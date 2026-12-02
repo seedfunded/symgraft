@@ -2,36 +2,46 @@
 
 **Transactional AST edit engine and multi-agent symbol-lease daemon in Rust.**
 
-`symgraft` replaces fragile line/string patching (`str_replace` / `apply_patch`) and heavy `git worktree` duplication with a single static Rust binary that works across **Claude Code**, **OpenAI Codex CLI**, **Antigravity / Gemini CLI**, **OpenCode**, **DeepSeek harness**, **Kimi**, **Qwen**, and **GLM**.
+`symgraft` replaces fragile text patching (`str_replace` / `apply_patch`) and heavy `git worktree` duplication with a single static Rust binary that works across **Claude Code**, **OpenAI Codex CLI**, **Antigravity / Gemini CLI**, **OpenCode**, **DeepSeek harness**, **Kimi**, **Qwen**, and **GLM**.
 
-## Why it exists
+<p align="center">
+  <img src="./assets/hero-architecture.svg" alt="symgraft architecture diagram" width="100%" />
+</p>
 
-1. **Zero `str_replace` whitespace/line-drift failures:** Every function, method, struct, class, interface, and impl block is addressed by a stable, content-addressed AST ID (`src/auth.rs::verify_token@a3f9c2d1`) powered by `tree-sitter`.
-2. **Concurrent multi-agent editing in the same file (no `git worktree`):** A local daemon (`0600` Unix domain socket on macOS/Linux; token-authenticated `127.0.0.1` loopback on Windows) coordinates sub-millisecond AST symbol leases. Multiple agents can edit sibling functions in the same file concurrently without clobbering each other or duplicating `target/` / `node_modules/`.
-3. **In-memory syntax gate & dry-run diff preview:** Every edit is spliced and re-parsed with `tree-sitter` in memory before touching disk—catching truncated or syntactically broken model output before it corrupts your working tree. Pass `--dry-run` to inspect the diff first.
-4. **Surgical symbol-level rollback:** Every edit is journaled in `.symgraft/` (`0700` on Unix) with O(1) sequence tracking and content-addressed blobs so you can roll back a single symbol (or transaction ID) without reverting sibling edits in the same file.
-5. **Hardened by default:** Canonical symlink-escape protection, 16 MiB bounded IPC reads, poison-safe mutex recovery, bounded daemon concurrency (64 concurrent workers), parallel multi-core workspace indexing, and zero telemetry or outbound network calls.
+## Why symgraft
 
-## Supported languages
+<p align="center">
+  <img src="./assets/before-after.svg" alt="Traditional str_replace and git worktrees versus symgraft" width="100%" />
+</p>
 
-- Rust (`.rs`)
-- Python (`.py`, `.pyi`)
-- TypeScript / TSX (`.ts`, `.mts`, `.cts`, `.tsx`)
-- JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`)
-- Go (`.go`)
+- **Content-addressed AST editing:** Targets symbols by `<file>::<symbol>@<hash>` using `tree-sitter` instead of brittle line numbers or whitespace-sensitive diffs.
+- **Same-file multi-agent concurrency:** A local daemon (`0600` Unix socket on macOS/Linux; token-authenticated `127.0.0.1` loopback on Windows) grants sub-millisecond AST symbol leases so multiple agents edit sibling functions in the same file concurrently.
+- **In-memory syntax gate & dry-run diffs:** Every edit is spliced and parsed with `tree-sitter` in memory before touching disk. Use `--dry-run` to preview the exact diff first.
+- **Surgical symbol rollback:** Every transaction is stored in `.symgraft/` (`0700` on Unix) with O(1) sequence tracking and content-addressed blobs so you can roll back one symbol without touching sibling edits.
+- **Hardened by default:** Canonical symlink-escape blocking, 16 MiB bounded IPC reads, poison-safe locking, bounded daemon concurrency (64 workers), multi-core parallel indexing, and zero telemetry or outbound network calls.
 
-## Build & Test
+## Supported Languages
+
+| Language | Extensions | Indexed Constructs |
+| :--- | :--- | :--- |
+| Rust | `.rs` | `fn`, `struct`, `enum`, `trait`, `impl`, `mod`, `type`, `const`, `static` |
+| Python | `.py`, `.pyi` | `def`, `class`, class methods |
+| TypeScript / TSX | `.ts`, `.mts`, `.cts`, `.tsx` | `function`, `class`, methods, `interface`, `type`, `enum`, top-level arrow functions |
+| JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx` | `function`, `class`, methods, top-level arrow functions |
+| Go | `.go` | `func`, receiver methods (`Receiver::Method`), `type` |
+
+## Installation
+
+```bash
+cargo install --path .
+```
+
+Or build and verify from source:
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
-```
-
-Install locally onto your `PATH`:
-
-```bash
-cargo install --path .
 ```
 
 ## Quick Start
@@ -53,14 +63,14 @@ symgraft edit src/auth.rs::verify_token@a3f9c2d1 --dry-run --code 'pub fn verify
 symgraft edit src/auth.rs::verify_token@a3f9c2d1 --agent claude-code --code 'pub fn verify_token(t: &str) -> bool { t.len() >= 16 }'
 ```
 
-### 4. Manage the local multi-agent symbol-lease daemon
+### 4. Run the local multi-agent symbol-lease daemon
 ```bash
 symgraft daemon start
 symgraft daemon status
 symgraft daemon stop
 ```
 
-Concurrent sibling leases in the same file:
+Coordinate sibling edits in the same file across different agents:
 ```bash
 symgraft lease acquire src/auth.rs login --agent claude-code
 symgraft lease acquire src/auth.rs logout --agent deepseek-v4
@@ -76,12 +86,12 @@ symgraft rollback src/auth.rs::verify_token
 
 ## Agent Integrations (MCP + `AGENTS.md`)
 
-Print ready-to-use configs for any coding agent:
+Print configs for every supported coding agent:
 ```bash
 symgraft init --agent all
 ```
 
-Or write `.mcp.json` and `AGENTS.md` directly into your repository:
+Scaffold `.mcp.json` and `AGENTS.md` in your workspace:
 ```bash
 symgraft init --write
 ```
@@ -106,7 +116,7 @@ args = ["mcp", "--agent", "codex-cli"]
 ```
 
 ### Antigravity / Gemini CLI / OpenCode / DeepSeek / Kimi / Qwen / GLM
-Run `symgraft mcp --agent <name>` as a local stdio MCP server, or invoke `symgraft` directly from any shell-capable agent harness using `--json` output.
+Run `symgraft mcp --agent <name>` as a local stdio MCP server, or invoke `symgraft` directly from any shell-capable agent harness with `--json` output.
 
 ## MCP Tools Exposed
 
@@ -123,4 +133,4 @@ Run `symgraft mcp --agent <name>` as a local stdio MCP server, or invoke `symgra
 
 ## License
 
-MIT
+Licensed under the [MIT License](./LICENSE). Copyright (c) 2026 Shahriyar.
