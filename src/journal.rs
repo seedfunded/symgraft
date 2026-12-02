@@ -1,12 +1,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ast::full_sha256;
 use crate::error::{GateError, Result};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -33,11 +36,20 @@ pub struct TxRecord {
     pub after_file_blob: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalHealth {
+    pub total_transactions: usize,
+    pub missing_blobs: usize,
+    pub corrupt_lines: usize,
+    pub ok: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Journal {
     state_dir: PathBuf,
     blobs_dir: PathBuf,
     ledger_path: PathBuf,
+    seq_path: PathBuf,
 }
 
 impl Journal {
@@ -45,11 +57,15 @@ impl Journal {
         let state_dir = workspace_root.join(".symgraft");
         let blobs_dir = state_dir.join("blobs");
         let ledger_path = state_dir.join("journal.jsonl");
+        let seq_path = state_dir.join("seq");
         fs::create_dir_all(&blobs_dir)?;
+        set_owner_only_dir(&state_dir);
+        set_owner_only_dir(&blobs_dir);
         Ok(Self {
             state_dir,
             blobs_dir,
             ledger_path,
+            seq_path,
         })
     }
 
@@ -61,7 +77,10 @@ impl Journal {
         let hash = full_sha256(bytes);
         let path = self.blobs_dir.join(&hash);
         if !path.exists() {
-            let tmp = self.blobs_dir.join(format!(".tmp-{hash}-{}", now_ms()));
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .blobs_dir
+                .join(format!(".tmp-{hash}-{}-{}-{seq}", std::process::id(), now_ms()));
             fs::write(&tmp, bytes)?;
             fs::rename(&tmp, &path)?;
         }
@@ -74,10 +93,30 @@ impl Journal {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// O(1) monotonic transaction sequence counter stored in `.symgraft/seq`.
+    fn next_tx_number(&self) -> Result<u64> {
+        let current = if self.seq_path.exists() {
+            fs::read_to_string(&self.seq_path)?
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            self.list_all()?.len() as u64
+        };
+        let next = current + 1;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .state_dir
+            .join(format!(".tmp-seq-{}-{seq}", std::process::id()));
+        fs::write(&tmp, next.to_string())?;
+        fs::rename(&tmp, &self.seq_path)?;
+        Ok(next)
+    }
+
     pub fn append(&self, mut record: TxRecord) -> Result<TxRecord> {
         if record.tx_id.is_empty() {
-            let existing = self.list_all()?;
-            record.tx_id = format!("tx-{:06}", existing.len() + 1);
+            let num = self.next_tx_number()?;
+            record.tx_id = format!("tx-{num:06}");
         }
         if record.timestamp_ms == 0 {
             record.timestamp_ms = now_ms();
@@ -138,6 +177,52 @@ impl Journal {
                 GateError::TransactionNotFound(format!("no edit found for {norm_file}::{symbol}"))
             })
     }
+
+    pub fn verify_integrity(&self) -> Result<JournalHealth> {
+        if !self.ledger_path.exists() {
+            return Ok(JournalHealth {
+                total_transactions: 0,
+                missing_blobs: 0,
+                corrupt_lines: 0,
+                ok: true,
+            });
+        }
+        let file = fs::File::open(&self.ledger_path)?;
+        let reader = BufReader::new(file);
+        let mut total = 0usize;
+        let mut missing_blobs = 0usize;
+        let mut corrupt_lines = 0usize;
+
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<TxRecord>(&line) {
+                Ok(rec) => {
+                    total += 1;
+                    for blob in [
+                        &rec.before_symbol_blob,
+                        &rec.after_symbol_blob,
+                        &rec.before_file_blob,
+                        &rec.after_file_blob,
+                    ] {
+                        if !self.blobs_dir.join(blob).exists() {
+                            missing_blobs += 1;
+                        }
+                    }
+                }
+                Err(_) => corrupt_lines += 1,
+            }
+        }
+
+        Ok(JournalHealth {
+            total_transactions: total,
+            missing_blobs,
+            corrupt_lines,
+            ok: missing_blobs == 0 && corrupt_lines == 0,
+        })
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -146,3 +231,12 @@ pub fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+#[cfg(unix)]
+fn set_owner_only_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_dir(_path: &Path) {}

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use serde_json::json;
 
 use symgraft::engine::GateEngine;
 use symgraft::integrate::{render_config, write_default_files, AgentPlatform};
@@ -60,6 +61,9 @@ enum Commands {
         /// Allow edits that introduce tree-sitter syntax errors
         #[arg(long)]
         allow_syntax_error: bool,
+        /// Validate syntax and preview symbol diff without modifying disk
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Insert a code snippet immediately after an anchor AST symbol
     Insert {
@@ -88,14 +92,20 @@ enum Commands {
         force_file: bool,
         #[arg(long, default_value = "cli")]
         agent: String,
+        /// Preview rollback diff without modifying disk
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show recent transactional edit history
     History {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Run the local Unix-socket multi-agent symbol-lease daemon
-    Daemon,
+    /// Manage the local multi-agent symbol-lease daemon (start, status, stop)
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCmd>,
+    },
     /// Manage multi-agent AST symbol leases via the local daemon
     Lease {
         #[command(subcommand)]
@@ -115,6 +125,18 @@ enum Commands {
         #[arg(long)]
         write: bool,
     },
+    /// Inspect workspace health, daemon status, journal integrity, and agent configs
+    Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCmd {
+    /// Run the daemon in the foreground
+    Start,
+    /// Check whether the workspace daemon is running
+    Status,
+    /// Gracefully stop the running workspace daemon
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,7 +198,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("// {} (L{}-{})", res.symbol.id, res.symbol.start_line, res.symbol.end_line);
+                println!(
+                    "// {} (L{}-{})",
+                    res.symbol.id, res.symbol.start_line, res.symbol.end_line
+                );
                 println!("{}", res.source);
             }
         }
@@ -187,8 +212,18 @@ fn run(cli: Cli) -> Result<(), String> {
             stdin,
             agent,
             allow_syntax_error,
+            dry_run,
         } => {
             let replacement = read_payload(code, file, stdin)?;
+            if dry_run {
+                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                let preview = engine
+                    .preview_edit(&target, &replacement, allow_syntax_error)
+                    .map_err(|e| e.to_string())?;
+                print_preview(&preview, cli.json)?;
+                return Ok(());
+            }
+
             let client = LeaseClient::for_workspace(&cli.workspace);
             let receipt = if client.is_running() {
                 match client
@@ -249,7 +284,19 @@ fn run(cli: Cli) -> Result<(), String> {
             tx,
             force_file,
             agent,
+            dry_run,
         } => {
+            if dry_run {
+                let target = target
+                    .ok_or_else(|| "--dry-run rollback currently requires <TARGET>".to_string())?;
+                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                let preview = engine
+                    .preview_rollback(&target)
+                    .map_err(|e| e.to_string())?;
+                print_preview(&preview, cli.json)?;
+                return Ok(());
+            }
+
             let client = LeaseClient::for_workspace(&cli.workspace);
             let receipt = if let Some(tx_id) = tx {
                 if client.is_running() {
@@ -318,9 +365,61 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Commands::Daemon => {
-            run_daemon_foreground(&cli.workspace).map_err(|e| e.to_string())?;
-        }
+        Commands::Daemon { action } => match action.unwrap_or(DaemonCmd::Start) {
+            DaemonCmd::Start => {
+                run_daemon_foreground(&cli.workspace).map_err(|e| e.to_string())?;
+            }
+            DaemonCmd::Status => {
+                let client = LeaseClient::for_workspace(&cli.workspace);
+                match client.send(&DaemonRequest::Ping) {
+                    Ok(DaemonResponse::Pong {
+                        pid,
+                        uptime_ms,
+                        active_leases,
+                    }) => {
+                        if cli.json {
+                            println!(
+                                "{}",
+                                json!({
+                                    "running": true,
+                                    "pid": pid,
+                                    "uptime_ms": uptime_ms,
+                                    "active_leases": active_leases
+                                })
+                            );
+                        } else {
+                            println!(
+                                "running (pid {pid}, uptime {uptime_ms}ms, active leases: {active_leases})"
+                            );
+                        }
+                    }
+                    _ => {
+                        if cli.json {
+                            println!("{}", json!({ "running": false }));
+                        } else {
+                            println!("stopped (run `symgraft daemon start` to launch)");
+                        }
+                    }
+                }
+            }
+            DaemonCmd::Stop => {
+                let client = LeaseClient::for_workspace(&cli.workspace);
+                match client
+                    .send(&DaemonRequest::Shutdown)
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::ShuttingDown => {
+                        if cli.json {
+                            println!("{}", json!({ "stopped": true }));
+                        } else {
+                            println!("daemon stopped");
+                        }
+                    }
+                    DaemonResponse::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected daemon response: {other:?}")),
+                }
+            }
+        },
         Commands::Lease { action } => {
             let client = LeaseClient::for_workspace(&cli.workspace);
             match action {
@@ -372,7 +471,10 @@ fn run(cli: Cli) -> Result<(), String> {
                                 serde_json::to_string_pretty(&lease).map_err(|e| e.to_string())?
                             );
                         } else {
-                            println!("released {} ({}::{})", lease.lease_id, lease.file, lease.symbol);
+                            println!(
+                                "released {} ({}::{})",
+                                lease.lease_id, lease.file, lease.symbol
+                            );
                         }
                     }
                     DaemonResponse::Error { message } => return Err(message),
@@ -419,6 +521,76 @@ fn run(cli: Cli) -> Result<(), String> {
                 print!("{}", render_config(platform));
             }
         }
+        Commands::Doctor => {
+            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+            let journal = engine
+                .journal()
+                .verify_integrity()
+                .map_err(|e| e.to_string())?;
+            let client = LeaseClient::for_workspace(engine.root());
+            let daemon = match client.send(&DaemonRequest::Ping) {
+                Ok(DaemonResponse::Pong {
+                    pid,
+                    uptime_ms,
+                    active_leases,
+                }) => json!({
+                    "running": true,
+                    "pid": pid,
+                    "uptime_ms": uptime_ms,
+                    "active_leases": active_leases
+                }),
+                _ => json!({ "running": false }),
+            };
+
+            let detected_configs: Vec<&str> = [
+                ".mcp.json",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+                "opencode.json",
+            ]
+            .into_iter()
+            .filter(|f| engine.root().join(f).exists())
+            .collect();
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "os": std::env::consts::OS,
+                        "workspace": engine.root(),
+                        "daemon": daemon,
+                        "journal": journal,
+                        "detected_configs": detected_configs,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("symgraft v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+                println!("workspace : {}", engine.root().display());
+                if daemon["running"] == true {
+                    println!(
+                        "daemon    : running (pid {}, uptime {}ms, active leases: {})",
+                        daemon["pid"], daemon["uptime_ms"], daemon["active_leases"]
+                    );
+                } else {
+                    println!("daemon    : stopped (single-agent mode active; run `symgraft daemon start` for multi-agent leases)");
+                }
+                println!(
+                    "journal   : {} ({} tx, {} missing blobs, {} corrupt lines)",
+                    if journal.ok { "ok" } else { "DEGRADED" },
+                    journal.total_transactions,
+                    journal.missing_blobs,
+                    journal.corrupt_lines
+                );
+                if detected_configs.is_empty() {
+                    println!("configs   : none detected (run `symgraft init --write` to scaffold .mcp.json & AGENTS.md)");
+                } else {
+                    println!("configs   : {}", detected_configs.join(", "));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -432,7 +604,8 @@ fn read_payload(
         return Ok(c);
     }
     if let Some(path) = file {
-        return fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()));
+        return fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()));
     }
     if stdin {
         let mut buf = String::new();
@@ -460,6 +633,26 @@ fn print_receipt(receipt: &symgraft::engine::EditReceipt, as_json: bool) -> Resu
             receipt.agent_id,
             receipt.syntax_verified
         );
+    }
+    Ok(())
+}
+
+fn print_preview(preview: &symgraft::engine::DryRunPreview, as_json: bool) -> Result<(), String> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(preview).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "dry-run: {}::{}  ({} -> {})  [syntax_verified: {}]",
+            preview.file,
+            preview.symbol,
+            preview.before_hash,
+            preview.after_hash,
+            preview.syntax_verified
+        );
+        print!("{}", preview.diff);
     }
     Ok(())
 }

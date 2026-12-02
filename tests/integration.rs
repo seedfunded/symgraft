@@ -65,10 +65,18 @@ func (s *Server) Health() string {
     let engine = GateEngine::open(dir.path()).unwrap();
     let symbols = engine.index_workspace(None).unwrap();
 
-    assert!(symbols.iter().any(|s| s.file == "src/auth.rs" && s.qualified_name == "impl AuthService::verify_token"));
-    assert!(symbols.iter().any(|s| s.file == "src/worker.py" && s.qualified_name == "JobRunner::run"));
-    assert!(symbols.iter().any(|s| s.file == "src/client.ts" && s.qualified_name == "fetchUser"));
-    assert!(symbols.iter().any(|s| s.file == "src/server.go" && s.qualified_name == "Server::Health"));
+    assert!(symbols
+        .iter()
+        .any(|s| s.file == "src/auth.rs" && s.qualified_name == "impl AuthService::verify_token"));
+    assert!(symbols
+        .iter()
+        .any(|s| s.file == "src/worker.py" && s.qualified_name == "JobRunner::run"));
+    assert!(symbols
+        .iter()
+        .any(|s| s.file == "src/client.ts" && s.qualified_name == "fetchUser"));
+    assert!(symbols
+        .iter()
+        .any(|s| s.file == "src/server.go" && s.qualified_name == "Server::Health"));
 
     let read = engine.read_symbol("src/auth.rs::verify_token").unwrap();
     assert!(read.source.contains("!token.is_empty()"));
@@ -84,9 +92,13 @@ fn syntax_gate_rejects_broken_edit_without_touching_disk() {
     let engine = GateEngine::open(dir.path()).unwrap();
     let sym = engine.read_symbol("lib.rs::add").unwrap().symbol;
 
-    // Truncated / syntactically broken model output
     let err = engine
-        .edit_symbol(&sym.id, "pub fn add(a: i32, b: i32) -> i32 { a + ", "deepseek-v4", false)
+        .edit_symbol(
+            &sym.id,
+            "pub fn add(a: i32, b: i32) -> i32 { a + ",
+            "deepseek-v4",
+            false,
+        )
         .unwrap_err();
 
     assert!(matches!(err, GateError::SyntaxError { .. }));
@@ -114,7 +126,6 @@ pub fn beta(x: i32) -> i32 {
     let alpha_orig = engine.read_symbol("math.rs::alpha").unwrap().symbol;
     let beta_orig = engine.read_symbol("math.rs::beta").unwrap().symbol;
 
-    // Agent 1 edits alpha
     engine
         .edit_symbol(
             &alpha_orig.id,
@@ -124,7 +135,6 @@ pub fn beta(x: i32) -> i32 {
         )
         .unwrap();
 
-    // Stale hash on alpha is rejected
     let stale = engine
         .edit_symbol(
             &alpha_orig.id,
@@ -135,7 +145,6 @@ pub fn beta(x: i32) -> i32 {
         .unwrap_err();
     assert!(matches!(stale, GateError::HashMismatch { .. }));
 
-    // Agent 2 edits beta using its original hash (still valid despite alpha changing!)
     engine
         .edit_symbol(
             &beta_orig.id,
@@ -145,11 +154,14 @@ pub fn beta(x: i32) -> i32 {
         )
         .unwrap();
 
-    // Surgically roll back ONLY alpha; beta's edit MUST remain intact
     engine.rollback_symbol("math.rs::alpha", "cli").unwrap();
     let final_src = fs::read_to_string(&file_path).unwrap();
     assert!(final_src.contains("x + 1"));
     assert!(final_src.contains("x * 20"));
+
+    let health = engine.journal().verify_integrity().unwrap();
+    assert!(health.ok);
+    assert_eq!(health.total_transactions, 3);
 }
 
 #[test]
@@ -177,7 +189,6 @@ pub fn logout(user: &str) -> bool {
     let root_a = dir.path().to_path_buf();
     let root_b = dir.path().to_path_buf();
 
-    // Acquire leases on sibling symbols concurrently and verify conflict enforcement
     let client = LeaseClient::for_workspace(dir.path());
     let lease_a = match client
         .send(&DaemonRequest::Acquire {
@@ -192,7 +203,6 @@ pub fn logout(user: &str) -> bool {
         other => panic!("expected lease, got {other:?}"),
     };
 
-    // Conflicting acquire by another agent on the SAME symbol must fail
     let conflict = client
         .send(&DaemonRequest::Acquire {
             file: "service.rs".into(),
@@ -203,7 +213,6 @@ pub fn logout(user: &str) -> bool {
         .unwrap();
     assert!(matches!(conflict, DaemonResponse::Error { .. }));
 
-    // Sibling symbol acquire by deepseek-v4 in the SAME file succeeds
     let lease_b = match client
         .send(&DaemonRequest::Acquire {
             file: "service.rs".into(),
@@ -217,7 +226,6 @@ pub fn logout(user: &str) -> bool {
         other => panic!("expected sibling lease, got {other:?}"),
     };
 
-    // Execute both edits concurrently from separate threads through the daemon
     let t1 = thread::spawn(move || {
         let c = LeaseClient::for_workspace(&root_a);
         c.send(&DaemonRequest::ApplyEdit {
@@ -244,7 +252,6 @@ pub fn logout(user: &str) -> bool {
     assert!(matches!(t1.join().unwrap(), DaemonResponse::Receipt { .. }));
     assert!(matches!(t2.join().unwrap(), DaemonResponse::Receipt { .. }));
 
-    // Release leases
     assert!(matches!(
         client
             .send(&DaemonRequest::Release {
@@ -269,6 +276,119 @@ pub fn logout(user: &str) -> bool {
     assert!(merged.contains("!user.trim().is_empty()"));
 
     handle.stop();
+}
+
+#[test]
+fn high_concurrency_20_agents_same_file_zero_data_loss() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("stress.rs");
+
+    let mut initial = String::new();
+    for i in 0..20 {
+        initial.push_str(&format!("pub fn worker_{i}() -> usize {{\n    {i}\n}}\n\n"));
+    }
+    fs::write(&file_path, &initial).unwrap();
+
+    let handle = spawn_daemon(dir.path()).unwrap();
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let ids: Vec<String> = (0..20)
+        .map(|i| {
+            engine
+                .read_symbol(&format!("stress.rs::worker_{i}"))
+                .unwrap()
+                .symbol
+                .id
+        })
+        .collect();
+
+    let mut threads = Vec::new();
+    for (i, id) in ids.into_iter().enumerate() {
+        let root = dir.path().to_path_buf();
+        threads.push(thread::spawn(move || {
+            let client = LeaseClient::for_workspace(&root);
+            let agent = format!("agent-{i}");
+            let lease = match client
+                .send(&DaemonRequest::Acquire {
+                    file: "stress.rs".into(),
+                    symbol: format!("worker_{i}"),
+                    agent_id: agent.clone(),
+                    ttl_secs: 60,
+                })
+                .unwrap()
+            {
+                DaemonResponse::Lease { lease } => lease,
+                other => panic!("agent {i} lease failed: {other:?}"),
+            };
+
+            let resp = client
+                .send(&DaemonRequest::ApplyEdit {
+                    target: id,
+                    replacement: format!(
+                        "pub fn worker_{i}() -> usize {{\n    {}\n}}",
+                        i + 1000
+                    ),
+                    agent_id: agent.clone(),
+                    allow_syntax_error: false,
+                })
+                .unwrap();
+            assert!(
+                matches!(resp, DaemonResponse::Receipt { .. }),
+                "agent {i} edit failed: {resp:?}"
+            );
+
+            let _ = client.send(&DaemonRequest::Release {
+                lease_id: lease.lease_id,
+                agent_id: agent,
+            });
+        }));
+    }
+
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    let final_src = fs::read_to_string(&file_path).unwrap();
+    for i in 0..20 {
+        let expected = format!("pub fn worker_{i}() -> usize {{\n    {}\n}}", i + 1000);
+        assert!(final_src.contains(&expected), "missing update for worker_{i}");
+    }
+
+    let health = engine.journal().verify_integrity().unwrap();
+    assert!(health.ok);
+    assert_eq!(health.total_transactions, 20);
+
+    handle.stop();
+}
+
+#[test]
+fn dry_run_previews_diff_without_touching_disk() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("demo.rs");
+    let original = "pub fn answer() -> i32 {\n    41\n}\n";
+    fs::write(&file_path, original).unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let preview = engine
+        .preview_edit("demo.rs::answer", "pub fn answer() -> i32 {\n    42\n}", false)
+        .unwrap();
+
+    assert!(preview.syntax_verified);
+    assert!(preview.diff.contains("-     41"));
+    assert!(preview.diff.contains("+     42"));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+}
+
+#[test]
+fn daemon_status_and_graceful_shutdown() {
+    let dir = tempdir().unwrap();
+    let _handle = spawn_daemon(dir.path()).unwrap();
+    let client = LeaseClient::for_workspace(dir.path());
+
+    assert!(client.is_running());
+    match client.send(&DaemonRequest::Shutdown).unwrap() {
+        DaemonResponse::ShuttingDown => {}
+        other => panic!("expected ShuttingDown, got {other:?}"),
+    }
 }
 
 #[test]
@@ -300,7 +420,9 @@ fn mcp_jsonrpc_roundtrip() {
 
     let list_resp: Value = serde_json::from_str(
         &server
-            .handle_line(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
+            .handle_line(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+            )
             .unwrap(),
     )
     .unwrap();
@@ -337,5 +459,22 @@ fn path_escape_is_blocked() {
     let dir = tempdir().unwrap();
     let engine = GateEngine::open(dir.path()).unwrap();
     let err = engine.read_symbol("../etc/passwd::root").unwrap_err();
+    assert!(matches!(err, GateError::PathEscape(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_is_blocked() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempdir().unwrap();
+    let secret = outside.path().join("secret.rs");
+    fs::write(&secret, "pub fn leak() -> &'static str { \"secret\" }\n").unwrap();
+
+    let workspace = tempdir().unwrap();
+    symlink(&secret, workspace.path().join("evil.rs")).unwrap();
+
+    let engine = GateEngine::open(workspace.path()).unwrap();
+    let err = engine.read_symbol("evil.rs::leak").unwrap_err();
     assert!(matches!(err, GateError::PathEscape(_)));
 }

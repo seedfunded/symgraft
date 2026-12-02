@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +13,44 @@ use crate::ast::SymbolTarget;
 use crate::engine::{EditReceipt, GateEngine};
 use crate::error::{GateError, Result};
 use crate::journal::now_ms;
+
+/// Maximum IPC message size accepted by the daemon (16 MiB) to prevent OOM DoS.
+pub const MAX_IPC_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum concurrent client handler threads served by the daemon.
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct ActiveConnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveConnGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        loop {
+            let current = counter.load(Ordering::Acquire);
+            if current >= MAX_CONCURRENT_CONNS {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Arc::clone(counter),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Lease {
@@ -54,14 +90,12 @@ impl LeaseTable {
         let norm_file = file.replace('\\', "/");
         let ttl_ms = ttl_secs.clamp(5, 3600) * 1000;
 
-        // Check hierarchical conflicts in the same file
         for existing in self.leases.values_mut() {
             if existing.file != norm_file {
                 continue;
             }
             if symbols_conflict(&existing.symbol, symbol) {
                 if existing.agent_id == agent_id && existing.symbol == symbol {
-                    // Idempotent re-acquire / renew by same agent
                     existing.expires_at_ms = now + ttl_ms;
                     return Ok(existing.clone());
                 }
@@ -148,7 +182,9 @@ impl LeaseTable {
                 expires_at_ms: existing.expires_at_ms,
             });
         }
-        Ok(self.leases.remove(lease_id).expect("checked above"))
+        self.leases
+            .remove(lease_id)
+            .ok_or_else(|| GateError::LeaseNotFound(lease_id.to_string()))
     }
 
     pub fn list(&mut self) -> Vec<Lease> {
@@ -159,9 +195,6 @@ impl LeaseTable {
     }
 }
 
-/// Two symbols in the same file conflict if they are identical or one is nested inside the other
-/// (e.g. `AuthService` and `AuthService::verify_token`). Sibling symbols like `login` and `logout`
-/// do NOT conflict and can be edited concurrently.
 pub fn symbols_conflict(a: &str, b: &str) -> bool {
     if a == b || a == "*" || b == "*" {
         return true;
@@ -175,6 +208,7 @@ pub fn symbols_conflict(a: &str, b: &str) -> bool {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
+    Shutdown,
     Acquire {
         file: String,
         symbol: String,
@@ -217,15 +251,45 @@ pub enum DaemonRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
-    Pong { pid: u32, uptime_ms: u64 },
-    Lease { lease: Lease },
-    Leases { leases: Vec<Lease> },
-    Receipt { receipt: EditReceipt },
-    Error { message: String },
+    Pong {
+        pid: u32,
+        uptime_ms: u64,
+        active_leases: usize,
+    },
+    ShuttingDown,
+    Lease {
+        lease: Lease,
+    },
+    Leases {
+        leases: Vec<Lease>,
+    },
+    Receipt {
+        receipt: EditReceipt,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    request: DaemonRequest,
 }
 
 pub fn socket_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".symgraft").join("daemon.sock")
+}
+
+#[cfg(windows)]
+fn port_file_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".symgraft").join("daemon.port")
+}
+
+#[cfg(windows)]
+fn token_file_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".symgraft").join("daemon.token")
 }
 
 struct DaemonState {
@@ -233,29 +297,50 @@ struct DaemonState {
     leases: Mutex<LeaseTable>,
     file_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     started_at_ms: AtomicU64,
+    shutdown: Arc<AtomicBool>,
+    expected_token: Option<String>,
 }
 
 impl DaemonState {
     fn file_mutex(&self, file: &str) -> Arc<Mutex<()>> {
-        let mut map = self.file_locks.lock().expect("file_locks poisoned");
+        let mut map = lock_unpoisoned(&self.file_locks);
         map.entry(file.replace('\\', "/"))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
+    fn handle_envelope(&self, env: WireEnvelope) -> DaemonResponse {
+        if let Some(expected) = &self.expected_token {
+            if env.token.as_deref() != Some(expected.as_str()) {
+                return DaemonResponse::Error {
+                    message: "unauthorized daemon request".to_string(),
+                };
+            }
+        }
+        self.handle(env.request)
+    }
+
     fn handle(&self, req: DaemonRequest) -> DaemonResponse {
         match req {
-            DaemonRequest::Ping => DaemonResponse::Pong {
-                pid: std::process::id(),
-                uptime_ms: now_ms().saturating_sub(self.started_at_ms.load(Ordering::Relaxed)),
-            },
+            DaemonRequest::Ping => {
+                let active_leases = lock_unpoisoned(&self.leases).list().len();
+                DaemonResponse::Pong {
+                    pid: std::process::id(),
+                    uptime_ms: now_ms().saturating_sub(self.started_at_ms.load(Ordering::Relaxed)),
+                    active_leases,
+                }
+            }
+            DaemonRequest::Shutdown => {
+                self.shutdown.store(true, Ordering::SeqCst);
+                DaemonResponse::ShuttingDown
+            }
             DaemonRequest::Acquire {
                 file,
                 symbol,
                 agent_id,
                 ttl_secs,
             } => {
-                let mut table = self.leases.lock().expect("leases poisoned");
+                let mut table = lock_unpoisoned(&self.leases);
                 match table.acquire(&file, &symbol, &agent_id, ttl_secs) {
                     Ok(lease) => DaemonResponse::Lease { lease },
                     Err(e) => DaemonResponse::Error {
@@ -268,7 +353,7 @@ impl DaemonState {
                 agent_id,
                 ttl_secs,
             } => {
-                let mut table = self.leases.lock().expect("leases poisoned");
+                let mut table = lock_unpoisoned(&self.leases);
                 match table.renew(&lease_id, &agent_id, ttl_secs) {
                     Ok(lease) => DaemonResponse::Lease { lease },
                     Err(e) => DaemonResponse::Error {
@@ -277,7 +362,7 @@ impl DaemonState {
                 }
             }
             DaemonRequest::Release { lease_id, agent_id } => {
-                let mut table = self.leases.lock().expect("leases poisoned");
+                let mut table = lock_unpoisoned(&self.leases);
                 match table.release(&lease_id, &agent_id) {
                     Ok(lease) => DaemonResponse::Lease { lease },
                     Err(e) => DaemonResponse::Error {
@@ -286,7 +371,7 @@ impl DaemonState {
                 }
             }
             DaemonRequest::List => {
-                let mut table = self.leases.lock().expect("leases poisoned");
+                let mut table = lock_unpoisoned(&self.leases);
                 DaemonResponse::Leases {
                     leases: table.list(),
                 }
@@ -306,7 +391,7 @@ impl DaemonState {
                     }
                 };
                 {
-                    let mut table = self.leases.lock().expect("leases poisoned");
+                    let mut table = lock_unpoisoned(&self.leases);
                     if let Err(e) =
                         table.check_write_allowed(&parsed.file, &parsed.symbol, &agent_id)
                     {
@@ -316,7 +401,7 @@ impl DaemonState {
                     }
                 }
                 let file_lock = self.file_mutex(&parsed.file);
-                let _guard = file_lock.lock().expect("file mutex poisoned");
+                let _guard = lock_unpoisoned(&file_lock);
                 match self
                     .engine
                     .edit_symbol(&target, &replacement, &agent_id, allow_syntax_error)
@@ -342,7 +427,7 @@ impl DaemonState {
                     }
                 };
                 {
-                    let mut table = self.leases.lock().expect("leases poisoned");
+                    let mut table = lock_unpoisoned(&self.leases);
                     if let Err(e) =
                         table.check_write_allowed(&parsed.file, &parsed.symbol, &agent_id)
                     {
@@ -352,7 +437,7 @@ impl DaemonState {
                     }
                 }
                 let file_lock = self.file_mutex(&parsed.file);
-                let _guard = file_lock.lock().expect("file mutex poisoned");
+                let _guard = lock_unpoisoned(&file_lock);
                 match self
                     .engine
                     .insert_after(&target, &snippet, &agent_id, allow_syntax_error)
@@ -373,7 +458,7 @@ impl DaemonState {
                     }
                 };
                 let file_lock = self.file_mutex(&parsed.file);
-                let _guard = file_lock.lock().expect("file mutex poisoned");
+                let _guard = lock_unpoisoned(&file_lock);
                 match self.engine.rollback_symbol(&target, &agent_id) {
                     Ok(receipt) => DaemonResponse::Receipt { receipt },
                     Err(e) => DaemonResponse::Error {
@@ -395,171 +480,451 @@ impl DaemonState {
     }
 }
 
-pub struct DaemonHandle {
-    shutdown: Arc<AtomicBool>,
-    sock: PathBuf,
-    join: Option<thread::JoinHandle<()>>,
+fn read_bounded_line<R: Read>(reader: R) -> Result<String> {
+    let mut limited = BufReader::new(reader.take((MAX_IPC_BYTES + 1) as u64));
+    let mut line = String::new();
+    let n = limited.read_line(&mut line)?;
+    if n > MAX_IPC_BYTES {
+        return Err(GateError::PayloadTooLarge(MAX_IPC_BYTES));
+    }
+    Ok(line)
 }
 
-impl DaemonHandle {
-    pub fn socket_path(&self) -> &Path {
-        &self.sock
-    }
-
-    pub fn stop(mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.sock);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+fn handle_stream<S: Read + Write>(mut stream: S, state: &DaemonState) -> Result<()> {
+    let line = match read_bounded_line(&mut stream) {
+        Ok(l) => l,
+        Err(e) => {
+            let resp = DaemonResponse::Error {
+                message: e.to_string(),
+            };
+            let payload = serde_json::to_string(&resp)?;
+            let _ = writeln!(stream, "{payload}");
+            let _ = stream.flush();
+            return Ok(());
         }
-        let _ = fs::remove_file(&self.sock);
+    };
+    if line.trim().is_empty() {
+        return Ok(());
     }
-}
 
-impl Drop for DaemonHandle {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.sock);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+    // Accept either a wrapped WireEnvelope or a raw DaemonRequest (when no token is required)
+    let resp = if let Ok(env) = serde_json::from_str::<WireEnvelope>(&line) {
+        state.handle_envelope(env)
+    } else if state.expected_token.is_none() {
+        match serde_json::from_str::<DaemonRequest>(&line) {
+            Ok(req) => state.handle(req),
+            Err(e) => DaemonResponse::Error {
+                message: format!("invalid daemon request: {e}"),
+            },
         }
-        let _ = fs::remove_file(&self.sock);
-    }
+    } else {
+        DaemonResponse::Error {
+            message: "invalid or unauthenticated daemon request".to_string(),
+        }
+    };
+
+    let payload = serde_json::to_string(&resp)?;
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+    Ok(())
 }
 
-pub fn spawn_daemon(workspace_root: &Path) -> Result<DaemonHandle> {
-    let engine = GateEngine::open(workspace_root)?;
-    let sock = socket_path(engine.root());
-    if sock.exists() {
+// ---------- Unix Transport (macOS & Linux) ----------
+
+#[cfg(unix)]
+mod transport {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    pub struct DaemonHandle {
+        shutdown: Arc<AtomicBool>,
+        sock: PathBuf,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DaemonHandle {
+        pub fn socket_path(&self) -> &Path {
+            &self.sock
+        }
+
+        pub fn stop(mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.sock);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            let _ = fs::remove_file(&self.sock);
+        }
+    }
+
+    impl Drop for DaemonHandle {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.sock);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            let _ = fs::remove_file(&self.sock);
+        }
+    }
+
+    fn bind_checked(engine: &GateEngine) -> Result<(UnixListener, PathBuf)> {
+        let sock = socket_path(engine.root());
+        if sock.exists() {
+            let client = LeaseClient::for_workspace(engine.root());
+            if client.is_running() {
+                return Err(GateError::Daemon(format!(
+                    "daemon is already running at {}",
+                    sock.display()
+                )));
+            }
+            let _ = fs::remove_file(&sock);
+        }
+        let listener = UnixListener::bind(&sock)?;
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok((listener, sock))
+    }
+
+    pub fn spawn_daemon(workspace_root: &Path) -> Result<DaemonHandle> {
+        let engine = GateEngine::open(workspace_root)?;
+        let (listener, sock) = bind_checked(&engine)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let state = Arc::new(DaemonState {
+            engine,
+            leases: Mutex::new(LeaseTable::new()),
+            file_locks: Mutex::new(HashMap::new()),
+            started_at_ms: AtomicU64::new(now_ms()),
+            shutdown: Arc::clone(&shutdown),
+            expected_token: None,
+        });
+        let shutdown_clone = Arc::clone(&shutdown);
+        let sock_clone = sock.clone();
+
+        let join = thread::spawn(move || {
+            accept_loop(listener, state, shutdown_clone, active_conns);
+            let _ = fs::remove_file(&sock_clone);
+        });
+
+        Ok(DaemonHandle {
+            shutdown,
+            sock,
+            join: Some(join),
+        })
+    }
+
+    pub fn run_daemon_foreground(workspace_root: &Path) -> Result<()> {
+        let engine = GateEngine::open(workspace_root)?;
+        let (listener, sock) = bind_checked(&engine)?;
+        eprintln!(
+            "symgraft daemon listening on {} (workspace: {})",
+            sock.display(),
+            engine.root().display()
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(DaemonState {
+            engine,
+            leases: Mutex::new(LeaseTable::new()),
+            file_locks: Mutex::new(HashMap::new()),
+            started_at_ms: AtomicU64::new(now_ms()),
+            shutdown: Arc::clone(&shutdown),
+            expected_token: None,
+        });
+
+        accept_loop(listener, state, shutdown, active_conns);
         let _ = fs::remove_file(&sock);
+        Ok(())
     }
-    let listener = UnixListener::bind(&sock)?;
-    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
 
-    let state = Arc::new(DaemonState {
-        engine,
-        leases: Mutex::new(LeaseTable::new()),
-        file_locks: Mutex::new(HashMap::new()),
-        started_at_ms: AtomicU64::new(now_ms()),
-    });
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_clone = Arc::clone(&shutdown);
-
-    let join = thread::spawn(move || {
-        while !shutdown_clone.load(Ordering::SeqCst) {
+    fn accept_loop(
+        listener: UnixListener,
+        state: Arc<DaemonState>,
+        shutdown: Arc<AtomicBool>,
+        active_conns: Arc<AtomicUsize>,
+    ) {
+        while !shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => {
-                    let st = Arc::clone(&state);
-                    thread::spawn(move || {
-                        let _ = handle_client(stream, &st);
-                    });
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    if let Some(guard) = ActiveConnGuard::try_acquire(&active_conns) {
+                        let st = Arc::clone(&state);
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_stream(stream, &st);
+                        });
+                    } else {
+                        let resp = DaemonResponse::Error {
+                            message: GateError::DaemonBusy(MAX_CONCURRENT_CONNS).to_string(),
+                        };
+                        if let Ok(payload) = serde_json::to_string(&resp) {
+                            let _ = writeln!(stream, "{payload}");
+                            let _ = stream.flush();
+                        }
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => break,
             }
         }
-    });
-
-    Ok(DaemonHandle {
-        shutdown,
-        sock,
-        join: Some(join),
-    })
-}
-
-pub fn run_daemon_foreground(workspace_root: &Path) -> Result<()> {
-    let engine = GateEngine::open(workspace_root)?;
-    let sock = socket_path(engine.root());
-    if sock.exists() {
-        let _ = fs::remove_file(&sock);
     }
-    let listener = UnixListener::bind(&sock)?;
-    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 
-    eprintln!(
-        "symgraft daemon listening on {} (workspace: {})",
-        sock.display(),
-        engine.root().display()
-    );
+    pub struct LeaseClient {
+        sock: PathBuf,
+    }
 
-    let state = Arc::new(DaemonState {
-        engine,
-        leases: Mutex::new(LeaseTable::new()),
-        file_locks: Mutex::new(HashMap::new()),
-        started_at_ms: AtomicU64::new(now_ms()),
-    });
-
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let st = Arc::clone(&state);
-                thread::spawn(move || {
-                    let _ = handle_client(stream, &st);
-                });
-            }
-            Err(e) => {
-                eprintln!("symgraft daemon accept error: {e}");
+    impl LeaseClient {
+        pub fn for_workspace(workspace_root: &Path) -> Self {
+            let root = workspace_root
+                .canonicalize()
+                .unwrap_or_else(|_| workspace_root.to_path_buf());
+            Self {
+                sock: socket_path(&root),
             }
         }
+
+        pub fn is_running(&self) -> bool {
+            self.sock.exists()
+                && matches!(self.send(&DaemonRequest::Ping), Ok(DaemonResponse::Pong { .. }))
+        }
+
+        pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
+            let mut stream = UnixStream::connect(&self.sock).map_err(|e| {
+                GateError::Daemon(format!("cannot connect to {}: {e}", self.sock.display()))
+            })?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+            let line = serde_json::to_string(req)?;
+            writeln!(stream, "{line}")?;
+            stream.flush()?;
+
+            let resp_line = read_bounded_line(&mut stream)?;
+            let resp: DaemonResponse = serde_json::from_str(&resp_line)?;
+            Ok(resp)
+        }
     }
-    Ok(())
 }
 
-fn handle_client(stream: UnixStream, state: &DaemonState) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(());
+// ---------- Windows Transport (Authenticated Localhost TCP) ----------
+
+#[cfg(windows)]
+mod transport {
+    use super::*;
+    use crate::ast::full_sha256;
+    use std::net::{TcpListener, TcpStream};
+
+    pub struct DaemonHandle {
+        shutdown: Arc<AtomicBool>,
+        port_file: PathBuf,
+        token_file: PathBuf,
+        addr: String,
+        join: Option<thread::JoinHandle<()>>,
     }
-    let resp = match serde_json::from_str::<DaemonRequest>(&line) {
-        Ok(req) => state.handle(req),
-        Err(e) => DaemonResponse::Error {
-            message: format!("invalid daemon request: {e}"),
-        },
-    };
-    let mut writer = stream;
-    let payload = serde_json::to_string(&resp)?;
-    writeln!(writer, "{payload}")?;
-    writer.flush()?;
-    Ok(())
-}
 
-pub struct LeaseClient {
-    sock: PathBuf,
-}
+    impl DaemonHandle {
+        pub fn socket_path(&self) -> &Path {
+            &self.port_file
+        }
 
-impl LeaseClient {
-    pub fn for_workspace(workspace_root: &Path) -> Self {
-        let root = workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| workspace_root.to_path_buf());
-        Self {
-            sock: socket_path(&root),
+        pub fn stop(mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(&self.addr);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            let _ = fs::remove_file(&self.port_file);
+            let _ = fs::remove_file(&self.token_file);
         }
     }
 
-    pub fn is_running(&self) -> bool {
-        self.sock.exists() && matches!(self.send(&DaemonRequest::Ping), Ok(DaemonResponse::Pong { .. }))
+    impl Drop for DaemonHandle {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(&self.addr);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            let _ = fs::remove_file(&self.port_file);
+            let _ = fs::remove_file(&self.token_file);
+        }
     }
 
-    pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
-        let mut stream = UnixStream::connect(&self.sock)
-            .map_err(|e| GateError::Daemon(format!("cannot connect to {}: {e}", self.sock.display())))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    fn generate_token(root: &Path) -> String {
+        let seed = format!(
+            "{}-{}-{}-{:?}",
+            std::process::id(),
+            now_ms(),
+            root.display(),
+            std::time::Instant::now()
+        );
+        full_sha256(seed.as_bytes())
+    }
 
-        let line = serde_json::to_string(req)?;
-        writeln!(stream, "{line}")?;
-        stream.flush()?;
+    fn bind_checked(engine: &GateEngine) -> Result<(TcpListener, String, String, PathBuf, PathBuf)> {
+        let port_file = port_file_path(engine.root());
+        let token_file = token_file_path(engine.root());
+        if port_file.exists() {
+            let client = LeaseClient::for_workspace(engine.root());
+            if client.is_running() {
+                return Err(GateError::Daemon(
+                    "daemon is already running for this workspace".to_string(),
+                ));
+            }
+            let _ = fs::remove_file(&port_file);
+            let _ = fs::remove_file(&token_file);
+        }
 
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        reader.read_line(&mut resp_line)?;
-        let resp: DaemonResponse = serde_json::from_str(&resp_line)?;
-        Ok(resp)
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let addr = format!("127.0.0.1:{port}");
+        let token = generate_token(engine.root());
+        fs::write(&port_file, port.to_string())?;
+        fs::write(&token_file, &token)?;
+        listener.set_nonblocking(true)?;
+        Ok((listener, addr, token, port_file, token_file))
+    }
+
+    pub fn spawn_daemon(workspace_root: &Path) -> Result<DaemonHandle> {
+        let engine = GateEngine::open(workspace_root)?;
+        let (listener, addr, token, port_file, token_file) = bind_checked(&engine)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let state = Arc::new(DaemonState {
+            engine,
+            leases: Mutex::new(LeaseTable::new()),
+            file_locks: Mutex::new(HashMap::new()),
+            started_at_ms: AtomicU64::new(now_ms()),
+            shutdown: Arc::clone(&shutdown),
+            expected_token: Some(token),
+        });
+        let shutdown_clone = Arc::clone(&shutdown);
+        let pf = port_file.clone();
+        let tf = token_file.clone();
+
+        let join = thread::spawn(move || {
+            accept_loop(listener, state, shutdown_clone, active_conns);
+            let _ = fs::remove_file(&pf);
+            let _ = fs::remove_file(&tf);
+        });
+
+        Ok(DaemonHandle {
+            shutdown,
+            port_file,
+            token_file,
+            addr,
+            join: Some(join),
+        })
+    }
+
+    pub fn run_daemon_foreground(workspace_root: &Path) -> Result<()> {
+        let engine = GateEngine::open(workspace_root)?;
+        let (listener, addr, token, port_file, token_file) = bind_checked(&engine)?;
+        eprintln!(
+            "symgraft daemon listening on {addr} (workspace: {})",
+            engine.root().display()
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(DaemonState {
+            engine,
+            leases: Mutex::new(LeaseTable::new()),
+            file_locks: Mutex::new(HashMap::new()),
+            started_at_ms: AtomicU64::new(now_ms()),
+            shutdown: Arc::clone(&shutdown),
+            expected_token: Some(token),
+        });
+
+        accept_loop(listener, state, shutdown, active_conns);
+        let _ = fs::remove_file(&port_file);
+        let _ = fs::remove_file(&token_file);
+        Ok(())
+    }
+
+    fn accept_loop(
+        listener: TcpListener,
+        state: Arc<DaemonState>,
+        shutdown: Arc<AtomicBool>,
+        active_conns: Arc<AtomicUsize>,
+    ) {
+        while !shutdown.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    if let Some(guard) = ActiveConnGuard::try_acquire(&active_conns) {
+                        let st = Arc::clone(&state);
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_stream(stream, &st);
+                        });
+                    } else {
+                        let resp = DaemonResponse::Error {
+                            message: GateError::DaemonBusy(MAX_CONCURRENT_CONNS).to_string(),
+                        };
+                        if let Ok(payload) = serde_json::to_string(&resp) {
+                            let _ = writeln!(stream, "{payload}");
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    pub struct LeaseClient {
+        root: PathBuf,
+    }
+
+    impl LeaseClient {
+        pub fn for_workspace(workspace_root: &Path) -> Self {
+            let root = workspace_root
+                .canonicalize()
+                .unwrap_or_else(|_| workspace_root.to_path_buf());
+            Self { root }
+        }
+
+        pub fn is_running(&self) -> bool {
+            port_file_path(&self.root).exists()
+                && matches!(self.send(&DaemonRequest::Ping), Ok(DaemonResponse::Pong { .. }))
+        }
+
+        pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
+            let port = fs::read_to_string(port_file_path(&self.root))
+                .map_err(|e| GateError::Daemon(format!("daemon not running: {e}")))?;
+            let token = fs::read_to_string(token_file_path(&self.root))
+                .map_err(|e| GateError::Daemon(format!("missing daemon token: {e}")))?;
+            let addr = format!("127.0.0.1:{}", port.trim());
+            let mut stream = TcpStream::connect(&addr)
+                .map_err(|e| GateError::Daemon(format!("cannot connect to {addr}: {e}")))?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+            let env = serde_json::json!({
+                "token": token.trim(),
+                "request": req,
+            });
+            writeln!(stream, "{env}")?;
+            stream.flush()?;
+
+            let resp_line = read_bounded_line(&mut stream)?;
+            let resp: DaemonResponse = serde_json::from_str(&resp_line)?;
+            Ok(resp)
+        }
     }
 }
+
+pub use transport::{run_daemon_foreground, spawn_daemon, DaemonHandle, LeaseClient};
