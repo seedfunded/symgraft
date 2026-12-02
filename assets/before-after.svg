@@ -1,56 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 270" width="960" height="270" role="img" aria-label="Comparison of traditional str_replace and git worktrees versus symgraft AST transactions">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 300" width="1040" height="300" role="img" aria-label="Comparison between text patching with git worktrees versus symgraft AST transactions">
   <defs>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#11161F"/>
+    </linearGradient>
     <style>
-      .bg { fill: #FFFFFF; }
-      .col-old { fill: #FAFAFA; stroke: #E4E4E7; stroke-width: 1; }
-      .col-new { fill: #FFFFFF; stroke: #18181B; stroke-width: 1.25; }
-      .tag { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; }
-      .tag-muted { fill: #71717A; }
-      .tag-accent { fill: #D9480F; }
-      .heading { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #09090B; }
-      .item { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #18181B; }
-      .desc { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 11px; fill: #52525B; }
-      .bad { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 700; fill: #DC2626; }
-      .good { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 700; fill: #059669; }
+      .tag-old { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #F87171; letter-spacing: 0.06em; }
+      .tag-new { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #34D399; letter-spacing: 0.06em; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 15px; font-weight: 700; fill: #F0F6FC; }
+      .item { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 12.5px; font-weight: 600; fill: #E6EDF3; }
+      .desc { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 11.5px; fill: #8B949E; }
+      .bad { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; font-weight: 700; fill: #F87171; }
+      .good { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; font-weight: 700; fill: #34D399; }
     </style>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="960" height="270" rx="8"/>
-  <rect x="0.5" y="0.5" width="959" height="269" rx="8" fill="none" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="0" y="0" width="1040" height="300" rx="12" fill="url(#cardGrad)"/>
+  <rect x="0.75" y="0.75" width="1038.5" height="298.5" rx="12" fill="none" stroke="#30363D" stroke-width="1.5"/>
 
-  <!-- Left Panel: Traditional -->
-  <rect class="col-old" x="24" y="22" width="444" height="226" rx="6"/>
-  <text class="tag tag-muted" x="44" y="48">WITHOUT SYMGRAFT</text>
-  <text class="heading" x="44" y="70">Text Patching + git worktree</text>
-  <line x1="44" y1="84" x2="448" y2="84" stroke="#E4E4E7" stroke-width="1"/>
+  <!-- Left Panel: Without symgraft -->
+  <rect x="24" y="24" width="484" height="252" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text class="tag-old" x="46" y="52">WITHOUT SYMGRAFT</text>
+  <text class="title" x="46" y="76">Text Patching + git worktree</text>
+  <line x1="46" y1="92" x2="486" y2="92" stroke="#21262D" stroke-width="1"/>
 
-  <text class="bad" x="44" y="110">✕</text>
-  <text class="item" x="64" y="110">Fragile str_replace &amp; line-number drift</text>
-  <text class="desc" x="64" y="126">One whitespace shift fails the edit and triggers retry loops.</text>
+  <text class="bad" x="46" y="122">x</text>
+  <text class="item" x="68" y="122">Fragile str_replace &amp; line-number drift</text>
+  <text class="desc" x="68" y="140">One whitespace shift fails the edit and triggers retry loops.</text>
 
-  <text class="bad" x="44" y="152">✕</text>
-  <text class="item" x="64" y="152">Gigabytes duplicated per agent worktree</text>
-  <text class="desc" x="64" y="168">Separate target/ &amp; node_modules/, broken LSP, manual merges.</text>
+  <text class="bad" x="46" y="176">x</text>
+  <text class="item" x="68" y="176">Gigabytes duplicated per agent worktree</text>
+  <text class="desc" x="68" y="194">Separate target/ &amp; node_modules/, broken LSP, manual merges.</text>
 
-  <text class="bad" x="44" y="194">✕</text>
-  <text class="item" x="64" y="194">Broken syntax hits disk; git checkout nukes everything</text>
-  <text class="desc" x="64" y="210">Truncated model output corrupts files; no single-symbol undo.</text>
+  <text class="bad" x="46" y="230">x</text>
+  <text class="item" x="68" y="230">Broken syntax lands on disk; coarse git reset</text>
+  <text class="desc" x="68" y="248">Truncated model output corrupts files; no single-symbol undo.</text>
 
-  <!-- Right Panel: symgraft -->
-  <rect class="col-new" x="492" y="22" width="444" height="226" rx="6"/>
-  <text class="tag tag-accent" x="512" y="48">WITH SYMGRAFT</text>
-  <text class="heading" x="512" y="70">Transactional AST Symbol Grafting</text>
-  <line x1="512" y1="84" x2="916" y2="84" stroke="#E4E4E7" stroke-width="1"/>
+  <!-- Right Panel: With symgraft -->
+  <rect x="532" y="24" width="484" height="252" rx="8" fill="#161B22" stroke="#10B981" stroke-width="1.25"/>
+  <text class="tag-new" x="554" y="52">WITH SYMGRAFT</text>
+  <text class="title" x="554" y="76">Transactional AST Symbol Grafting</text>
+  <line x1="554" y1="92" x2="994" y2="92" stroke="#21262D" stroke-width="1"/>
 
-  <text class="good" x="512" y="110">✓</text>
-  <text class="item" x="532" y="110">Content-addressed symbol IDs (@sha256)</text>
-  <text class="desc" x="532" y="126">Re-resolves exact AST byte spans; rejects stale hashes cleanly.</text>
+  <text class="good" x="554" y="122">+</text>
+  <text class="item" x="576" y="122">Content-addressed symbol IDs (@sha256)</text>
+  <text class="desc" x="576" y="140">Re-resolves exact AST byte spans; rejects stale hashes cleanly.</text>
 
-  <text class="good" x="512" y="152">✓</text>
-  <text class="item" x="532" y="152">Concurrent sibling leases on one working tree</text>
-  <text class="desc" x="532" y="168">20+ agents edit different functions in one file with zero data loss.</text>
+  <text class="good" x="554" y="176">+</text>
+  <text class="item" x="576" y="176">Concurrent sibling leases on one working tree</text>
+  <text class="desc" x="576" y="194">20+ agents edit different functions in one file with zero data loss.</text>
 
-  <text class="good" x="512" y="194">✓</text>
-  <text class="item" x="532" y="194">In-memory syntax gate &amp; surgical symbol rollback</text>
-  <text class="desc" x="532" y="210">Invalid syntax never touches disk; undo one function, keep the rest.</text>
+  <text class="good" x="554" y="230">+</text>
+  <text class="item" x="576" y="230">In-memory syntax gate &amp; surgical symbol undo</text>
+  <text class="desc" x="576" y="248">Invalid syntax never hits disk; revert one function, keep the rest.</text>
 </svg>
