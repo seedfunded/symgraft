@@ -1,12 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::ast::{extract_symbols, short_sha256, validate_syntax, SymbolInfo, SymbolTarget};
+use crate::ast::{
+    extract_symbols, find_references_in_source, short_sha256, validate_syntax, SymbolInfo,
+    SymbolRef, SymbolTarget,
+};
 use crate::error::{GateError, Result};
 use crate::journal::{now_ms, Journal, TxAction, TxRecord};
 use crate::lang::SupportedLanguage;
@@ -22,6 +27,8 @@ pub struct ReadResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditReceipt {
     pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub file: String,
     pub symbol: String,
     pub before_hash: String,
@@ -29,6 +36,20 @@ pub struct EditReceipt {
     pub new_id: String,
     pub agent_id: String,
     pub syntax_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchEditSpec {
+    pub target: String,
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchReceipt {
+    pub batch_id: String,
+    pub agent_id: String,
+    pub files_modified: usize,
+    pub receipts: Vec<EditReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,8 +101,6 @@ impl GateEngine {
         }
         let abs = self.root.join(rel_path);
 
-        // Symlink-escape check: if path exists, canonicalize it; otherwise canonicalize
-        // its nearest existing ancestor and verify it stays strictly within `self.root`.
         if abs.exists() || fs::symlink_metadata(&abs).is_ok() {
             let canonical = abs
                 .canonicalize()
@@ -103,20 +122,12 @@ impl GateEngine {
         Ok((abs, cleaned))
     }
 
-    pub fn index_file(&self, rel_path: &str) -> Result<Vec<SymbolInfo>> {
-        let (abs, norm) = self.resolve_rel_path(rel_path)?;
-        let lang = SupportedLanguage::from_path(&abs)?;
-        let source = fs::read_to_string(&abs)?;
-        extract_symbols(lang, &source, &norm)
-    }
-
-    /// Parallel multi-core workspace symbol indexing with deterministic output ordering.
-    pub fn index_workspace(&self, path_filter: Option<&str>) -> Result<Vec<SymbolInfo>> {
+    fn collect_supported_files(&self, path_filter: Option<&str>) -> Result<Vec<String>> {
         let scan_root = match path_filter {
             Some(p) if !p.trim().is_empty() => {
-                let (abs, _) = self.resolve_rel_path(p)?;
+                let (abs, norm) = self.resolve_rel_path(p)?;
                 if abs.is_file() {
-                    return self.index_file(p);
+                    return Ok(vec![norm]);
                 }
                 abs
             }
@@ -143,7 +154,19 @@ impl GateEngine {
             }
         }
         candidate_files.sort();
+        Ok(candidate_files)
+    }
 
+    pub fn index_file(&self, rel_path: &str) -> Result<Vec<SymbolInfo>> {
+        let (abs, norm) = self.resolve_rel_path(rel_path)?;
+        let lang = SupportedLanguage::from_path(&abs)?;
+        let source = fs::read_to_string(&abs)?;
+        extract_symbols(lang, &source, &norm)
+    }
+
+    /// Parallel multi-core workspace symbol indexing with deterministic output ordering.
+    pub fn index_workspace(&self, path_filter: Option<&str>) -> Result<Vec<SymbolInfo>> {
+        let candidate_files = self.collect_supported_files(path_filter)?;
         if candidate_files.len() <= 4 {
             let mut all = Vec::new();
             for rel in &candidate_files {
@@ -183,6 +206,83 @@ impl GateEngine {
         });
 
         all.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.start_byte.cmp(&b.start_byte)));
+        Ok(all)
+    }
+
+    /// Zero-LSP AST-aware reference finder across the workspace (skips comments and strings).
+    pub fn find_references(
+        &self,
+        symbol_name: &str,
+        path_filter: Option<&str>,
+    ) -> Result<Vec<SymbolRef>> {
+        // Allow callers to pass either `verify_token` or `AuthService::verify_token`
+        let leaf = symbol_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(symbol_name)
+            .split('@')
+            .next()
+            .unwrap_or(symbol_name);
+
+        let candidate_files = self.collect_supported_files(path_filter)?;
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(candidate_files.len().max(1));
+
+        let mut all = if candidate_files.len() <= 4 {
+            let mut refs = Vec::new();
+            for rel in &candidate_files {
+                if let Ok((abs, norm)) = self.resolve_rel_path(rel) {
+                    if let (Ok(lang), Ok(src)) =
+                        (SupportedLanguage::from_path(&abs), fs::read_to_string(&abs))
+                    {
+                        if let Ok(mut found) = find_references_in_source(lang, &src, &norm, leaf) {
+                            refs.append(&mut found);
+                        }
+                    }
+                }
+            }
+            refs
+        } else {
+            let chunk_size = candidate_files.len().div_ceil(workers);
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in candidate_files.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for rel in chunk {
+                            if let Ok((abs, norm)) = self.resolve_rel_path(rel) {
+                                if let (Ok(lang), Ok(src)) =
+                                    (SupportedLanguage::from_path(&abs), fs::read_to_string(&abs))
+                                {
+                                    if let Ok(mut found) =
+                                        find_references_in_source(lang, &src, &norm, leaf)
+                                    {
+                                        local.append(&mut found);
+                                    }
+                                }
+                            }
+                        }
+                        local
+                    }));
+                }
+                let mut merged = Vec::new();
+                for h in handles {
+                    if let Ok(mut part) = h.join() {
+                        merged.append(&mut part);
+                    }
+                }
+                merged
+            })
+        };
+
+        all.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.column.cmp(&b.column))
+        });
         Ok(all)
     }
 
@@ -338,6 +438,7 @@ impl GateEngine {
 
         let tx = self.journal.append(TxRecord {
             tx_id: String::new(),
+            batch_id: None,
             timestamp_ms: now_ms(),
             agent_id: agent_id.to_string(),
             file: norm.clone(),
@@ -353,6 +454,7 @@ impl GateEngine {
 
         Ok(EditReceipt {
             tx_id: tx.tx_id,
+            batch_id: None,
             file: norm,
             symbol: sym.qualified_name.clone(),
             before_hash: sym.hash.clone(),
@@ -361,6 +463,298 @@ impl GateEngine {
             agent_id: agent_id.to_string(),
             syntax_verified: !allow_syntax_error,
         })
+    }
+
+    /// Applies an edit and runs a verification shell command (`cargo check`, `pytest`, `tsc`, etc.).
+    /// If the command exits non-zero, the edit is automatically rolled back on disk.
+    pub fn edit_symbol_verified(
+        &self,
+        raw_target: &str,
+        replacement: &str,
+        agent_id: &str,
+        allow_syntax_error: bool,
+        verify_cmd: &str,
+    ) -> Result<EditReceipt> {
+        let receipt = self.edit_symbol(raw_target, replacement, agent_id, allow_syntax_error)?;
+        if let Err(verify_err) = self.run_verify_command(verify_cmd) {
+            let _ = self.rollback_tx(&receipt.tx_id, agent_id, false);
+            return Err(verify_err);
+        }
+        Ok(receipt)
+    }
+
+    /// Deletes a single AST symbol with hash verification, syntax validation, and journaling.
+    pub fn delete_symbol(
+        &self,
+        raw_target: &str,
+        agent_id: &str,
+        allow_syntax_error: bool,
+    ) -> Result<EditReceipt> {
+        let target = SymbolTarget::parse(raw_target)?;
+        let (abs, norm) = self.resolve_rel_path(&target.file)?;
+        let lang = SupportedLanguage::from_path(&abs)?;
+        let old_source = fs::read_to_string(&abs)?;
+        let symbols = extract_symbols(lang, &old_source, &norm)?;
+        let sym = find_symbol(&symbols, &norm, &target.symbol)?;
+
+        if let Some(expected) = &target.expected_hash {
+            if &sym.hash != expected {
+                return Err(GateError::HashMismatch {
+                    file: norm,
+                    symbol: target.symbol,
+                    expected: expected.clone(),
+                    actual: sym.hash.clone(),
+                });
+            }
+        }
+
+        let old_sym_text = &old_source[sym.start_byte..sym.end_byte];
+        let mut new_source = String::with_capacity(old_source.len() - old_sym_text.len());
+        new_source.push_str(&old_source[..sym.start_byte]);
+        let tail = &old_source[sym.end_byte..];
+        let trimmed_tail = tail
+            .strip_prefix("\r\n\r\n")
+            .or_else(|| tail.strip_prefix("\n\n"))
+            .or_else(|| tail.strip_prefix("\r\n"))
+            .or_else(|| tail.strip_prefix('\n'))
+            .unwrap_or(tail);
+        new_source.push_str(trimmed_tail);
+
+        if !allow_syntax_error {
+            validate_syntax(lang, &new_source, &norm)?;
+        }
+
+        let before_symbol_blob = self.journal.store_blob(old_sym_text.as_bytes())?;
+        let after_symbol_blob = self.journal.store_blob(b"")?;
+        let before_file_blob = self.journal.store_blob(old_source.as_bytes())?;
+        let after_file_blob = self.journal.store_blob(new_source.as_bytes())?;
+
+        atomic_write(&abs, new_source.as_bytes())?;
+
+        let after_hash = short_sha256(b"");
+        let new_id = format!("{norm}::{}@deleted", sym.qualified_name);
+
+        let tx = self.journal.append(TxRecord {
+            tx_id: String::new(),
+            batch_id: None,
+            timestamp_ms: now_ms(),
+            agent_id: agent_id.to_string(),
+            file: norm.clone(),
+            symbol: sym.qualified_name.clone(),
+            action: TxAction::Delete,
+            before_symbol_hash: sym.hash.clone(),
+            after_symbol_hash: after_hash.clone(),
+            before_symbol_blob,
+            after_symbol_blob,
+            before_file_blob,
+            after_file_blob,
+        })?;
+
+        Ok(EditReceipt {
+            tx_id: tx.tx_id,
+            batch_id: None,
+            file: norm,
+            symbol: sym.qualified_name.clone(),
+            before_hash: sym.hash.clone(),
+            after_hash,
+            new_id,
+            agent_id: agent_id.to_string(),
+            syntax_verified: !allow_syntax_error,
+        })
+    }
+
+    /// Atomically validates ALL edits across one or more files in memory (hash checks + AST
+    /// syntax gates) before touching disk. If any single edit fails, zero files are modified.
+    pub fn edit_batch(
+        &self,
+        edits: &[BatchEditSpec],
+        agent_id: &str,
+        allow_syntax_error: bool,
+    ) -> Result<BatchReceipt> {
+        if edits.is_empty() {
+            return Err(GateError::BatchAborted(
+                "batch contains zero edits".to_string(),
+            ));
+        }
+
+        // Phase 1: Stage and validate every edit in memory per file.
+        struct StagedFile {
+            abs: PathBuf,
+            lang: SupportedLanguage,
+            original_source: String,
+            current_source: String,
+            staged_ops: Vec<(String, String, String, String, String)>, // (symbol, before_hash, after_hash, before_text, after_text)
+        }
+
+        let mut staged: BTreeMap<String, StagedFile> = BTreeMap::new();
+
+        for spec in edits {
+            let target = SymbolTarget::parse(&spec.target)?;
+            let (abs, norm) = self.resolve_rel_path(&target.file)?;
+            let lang = SupportedLanguage::from_path(&abs)?;
+
+            if !staged.contains_key(&norm) {
+                let original_source = fs::read_to_string(&abs)?;
+                staged.insert(
+                    norm.clone(),
+                    StagedFile {
+                        abs,
+                        lang,
+                        current_source: original_source.clone(),
+                        original_source,
+                        staged_ops: Vec::new(),
+                    },
+                );
+            }
+
+            let file_state = staged.get_mut(&norm).expect("inserted above");
+            let symbols = extract_symbols(file_state.lang, &file_state.current_source, &norm)?;
+            let sym = find_symbol(&symbols, &norm, &target.symbol)?;
+
+            if let Some(expected) = &target.expected_hash {
+                if &sym.hash != expected {
+                    return Err(GateError::HashMismatch {
+                        file: norm,
+                        symbol: target.symbol,
+                        expected: expected.clone(),
+                        actual: sym.hash.clone(),
+                    });
+                }
+            }
+
+            let old_sym_text = file_state.current_source[sym.start_byte..sym.end_byte].to_string();
+            let mut next_source = String::with_capacity(
+                file_state.current_source.len() - old_sym_text.len() + spec.replacement.len(),
+            );
+            next_source.push_str(&file_state.current_source[..sym.start_byte]);
+            next_source.push_str(&spec.replacement);
+            next_source.push_str(&file_state.current_source[sym.end_byte..]);
+
+            if !allow_syntax_error {
+                validate_syntax(file_state.lang, &next_source, &norm)?;
+            }
+
+            let after_hash = short_sha256(spec.replacement.as_bytes());
+            file_state.staged_ops.push((
+                sym.qualified_name.clone(),
+                sym.hash.clone(),
+                after_hash,
+                old_sym_text,
+                spec.replacement.clone(),
+            ));
+            file_state.current_source = next_source;
+        }
+
+        // Phase 2: All files validated cleanly. Commit atomically to disk and journal.
+        let batch_id = self.journal.next_batch_id()?;
+        let files_modified = staged.len();
+        let mut receipts = Vec::new();
+
+        for (norm, file_state) in staged {
+            let before_file_blob = self
+                .journal
+                .store_blob(file_state.original_source.as_bytes())?;
+            let after_file_blob = self
+                .journal
+                .store_blob(file_state.current_source.as_bytes())?;
+
+            atomic_write(&file_state.abs, file_state.current_source.as_bytes())?;
+
+            for (symbol, before_hash, after_hash, before_text, after_text) in file_state.staged_ops
+            {
+                let before_symbol_blob = self.journal.store_blob(before_text.as_bytes())?;
+                let after_symbol_blob = self.journal.store_blob(after_text.as_bytes())?;
+
+                let tx = self.journal.append(TxRecord {
+                    tx_id: String::new(),
+                    batch_id: Some(batch_id.clone()),
+                    timestamp_ms: now_ms(),
+                    agent_id: agent_id.to_string(),
+                    file: norm.clone(),
+                    symbol: symbol.clone(),
+                    action: TxAction::Replace,
+                    before_symbol_hash: before_hash.clone(),
+                    after_symbol_hash: after_hash.clone(),
+                    before_symbol_blob,
+                    after_symbol_blob,
+                    before_file_blob: before_file_blob.clone(),
+                    after_file_blob: after_file_blob.clone(),
+                })?;
+
+                receipts.push(EditReceipt {
+                    tx_id: tx.tx_id,
+                    batch_id: Some(batch_id.clone()),
+                    file: norm.clone(),
+                    symbol: symbol.clone(),
+                    before_hash,
+                    after_hash: after_hash.clone(),
+                    new_id: format!("{norm}::{symbol}@{after_hash}"),
+                    agent_id: agent_id.to_string(),
+                    syntax_verified: !allow_syntax_error,
+                });
+            }
+        }
+
+        Ok(BatchReceipt {
+            batch_id,
+            agent_id: agent_id.to_string(),
+            files_modified,
+            receipts,
+        })
+    }
+
+    pub fn edit_batch_verified(
+        &self,
+        edits: &[BatchEditSpec],
+        agent_id: &str,
+        allow_syntax_error: bool,
+        verify_cmd: &str,
+    ) -> Result<BatchReceipt> {
+        let receipt = self.edit_batch(edits, agent_id, allow_syntax_error)?;
+        if let Err(verify_err) = self.run_verify_command(verify_cmd) {
+            let _ = self.rollback_batch(&receipt.batch_id, agent_id);
+            return Err(verify_err);
+        }
+        Ok(receipt)
+    }
+
+    pub fn rollback_batch(&self, batch_id: &str, agent_id: &str) -> Result<Vec<EditReceipt>> {
+        let records = self.journal.find_batch(batch_id)?;
+        let mut receipts = Vec::new();
+        for rec in records.into_iter().rev() {
+            let receipt = self.apply_surgical_rollback(&rec, agent_id, false)?;
+            receipts.push(receipt);
+        }
+        Ok(receipts)
+    }
+
+    pub fn run_verify_command(&self, cmd: &str) -> Result<String> {
+        #[cfg(unix)]
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(&self.root)
+            .output()?;
+
+        #[cfg(windows)]
+        let output = Command::new("cmd")
+            .args(["/C", cmd])
+            .current_dir(&self.root)
+            .output()?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}{stderr}").trim().to_string();
+
+        if output.status.success() {
+            Ok(combined)
+        } else {
+            Err(GateError::VerifyFailed {
+                command: cmd.to_string(),
+                code: output.status.code(),
+                output: combined,
+            })
+        }
     }
 
     pub fn insert_after(
@@ -415,6 +809,7 @@ impl GateEngine {
 
         let tx = self.journal.append(TxRecord {
             tx_id: String::new(),
+            batch_id: None,
             timestamp_ms: now_ms(),
             agent_id: agent_id.to_string(),
             file: norm.clone(),
@@ -430,6 +825,7 @@ impl GateEngine {
 
         Ok(EditReceipt {
             tx_id: tx.tx_id,
+            batch_id: None,
             file: norm,
             symbol: sym.qualified_name.clone(),
             before_hash: sym.hash.clone(),
@@ -468,7 +864,7 @@ impl GateEngine {
         let lang = SupportedLanguage::from_path(&abs)?;
         let current_source = fs::read_to_string(&abs)?;
 
-        if force_file || prev.action == TxAction::InsertAfter {
+        if force_file || matches!(prev.action, TxAction::InsertAfter | TxAction::Delete) {
             let restored_file = self.journal.read_blob(&prev.before_file_blob)?;
             validate_syntax(lang, &restored_file, &norm)?;
             let before_file_blob = self.journal.store_blob(current_source.as_bytes())?;
@@ -477,6 +873,7 @@ impl GateEngine {
 
             let tx = self.journal.append(TxRecord {
                 tx_id: String::new(),
+                batch_id: prev.batch_id.clone(),
                 timestamp_ms: now_ms(),
                 agent_id: agent_id.to_string(),
                 file: norm.clone(),
@@ -492,6 +889,7 @@ impl GateEngine {
 
             return Ok(EditReceipt {
                 tx_id: tx.tx_id,
+                batch_id: prev.batch_id.clone(),
                 file: norm.clone(),
                 symbol: prev.symbol.clone(),
                 before_hash: prev.after_symbol_hash.clone(),
@@ -528,6 +926,7 @@ impl GateEngine {
 
         let tx = self.journal.append(TxRecord {
             tx_id: String::new(),
+            batch_id: prev.batch_id.clone(),
             timestamp_ms: now_ms(),
             agent_id: agent_id.to_string(),
             file: norm.clone(),
@@ -543,6 +942,7 @@ impl GateEngine {
 
         Ok(EditReceipt {
             tx_id: tx.tx_id,
+            batch_id: prev.batch_id.clone(),
             file: norm,
             symbol: sym.qualified_name.clone(),
             before_hash: sym.hash.clone(),

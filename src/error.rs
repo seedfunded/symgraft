@@ -61,6 +61,16 @@ pub enum GateError {
 
     #[error("daemon communication error: {0}")]
     Daemon(String),
+
+    #[error("batch transaction aborted before writing any file: {0}")]
+    BatchAborted(String),
+
+    #[error("verification command `{command}` failed (exit {code:?}); transaction automatically rolled back.\n{output}")]
+    VerifyFailed {
+        command: String,
+        code: Option<i32>,
+        output: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, GateError>;

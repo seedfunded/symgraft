@@ -16,6 +16,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum TxAction {
     Replace,
     InsertAfter,
+    Delete,
     RollbackSymbol,
     RollbackFile,
 }
@@ -23,6 +24,8 @@ pub enum TxAction {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxRecord {
     pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub timestamp_ms: u64,
     pub agent_id: String,
     pub file: String,
@@ -171,11 +174,33 @@ impl Journal {
             .find(|r| {
                 r.file == norm_file
                     && r.symbol == symbol
-                    && matches!(r.action, TxAction::Replace | TxAction::InsertAfter)
+                    && matches!(
+                        r.action,
+                        TxAction::Replace | TxAction::InsertAfter | TxAction::Delete
+                    )
             })
             .ok_or_else(|| {
                 GateError::TransactionNotFound(format!("no edit found for {norm_file}::{symbol}"))
             })
+    }
+
+    pub fn next_batch_id(&self) -> Result<String> {
+        let n = self.next_tx_number()?;
+        Ok(format!("batch-{n:06}"))
+    }
+
+    pub fn find_batch(&self, batch_id: &str) -> Result<Vec<TxRecord>> {
+        let records: Vec<TxRecord> = self
+            .list_all()?
+            .into_iter()
+            .filter(|r| r.batch_id.as_deref() == Some(batch_id))
+            .collect();
+        if records.is_empty() {
+            return Err(GateError::TransactionNotFound(format!(
+                "batch '{batch_id}' not found"
+            )));
+        }
+        Ok(records)
     }
 
     pub fn verify_integrity(&self) -> Result<JournalHealth> {
