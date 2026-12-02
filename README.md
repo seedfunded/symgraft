@@ -133,4 +133,4 @@ Run `symgraft mcp --agent <name>` as a local stdio MCP server, or invoke `symgra
 
 ## License
 
-Licensed under the [MIT License](./LICENSE). Copyright (c) 2026 Shahriyar.
+Licensed under the [MIT License](./LICENSE). Copyright (c) 2026 seedfunded.
