@@ -4,7 +4,7 @@ use std::thread;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
-use symgraft::engine::GateEngine;
+use symgraft::engine::{BatchEditSpec, GateEngine};
 use symgraft::error::GateError;
 use symgraft::lease::{spawn_daemon, DaemonRequest, DaemonResponse, LeaseClient};
 use symgraft::mcp::McpServer;
@@ -233,6 +233,7 @@ pub fn logout(user: &str) -> bool {
             replacement: "pub fn login(user: &str) -> bool {\n    user.len() >= 3\n}".into(),
             agent_id: "claude-code".into(),
             allow_syntax_error: false,
+            verify_cmd: None,
         })
         .unwrap()
     });
@@ -245,6 +246,7 @@ pub fn logout(user: &str) -> bool {
                 .into(),
             agent_id: "deepseek-v4".into(),
             allow_syntax_error: false,
+            verify_cmd: None,
         })
         .unwrap()
     });
@@ -329,6 +331,7 @@ fn high_concurrency_20_agents_same_file_zero_data_loss() {
                     ),
                     agent_id: agent.clone(),
                     allow_syntax_error: false,
+                    verify_cmd: None,
                 })
                 .unwrap();
             assert!(
@@ -426,7 +429,7 @@ fn mcp_jsonrpc_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 11);
 
     let edit_resp: Value = serde_json::from_str(
         &server
@@ -477,4 +480,148 @@ fn symlink_escape_is_blocked() {
     let engine = GateEngine::open(workspace.path()).unwrap();
     let err = engine.read_symbol("evil.rs::leak").unwrap_err();
     assert!(matches!(err, GateError::PathEscape(_)));
+}
+
+#[test]
+fn ast_refs_finds_call_sites_and_skips_comments_and_strings() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/auth.rs"),
+        r#"// verify_token in a comment should be ignored
+pub fn verify_token(token: &str) -> bool {
+    let label = "verify_token in string literal";
+    !token.is_empty() && !label.is_empty()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/routes.rs"),
+        r#"pub fn handle_login(tok: &str) -> bool {
+    verify_token(tok)
+}
+"#,
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let refs = engine.find_references("verify_token", None).unwrap();
+
+    // Only 2 real identifier occurrences: the definition in auth.rs and the call in routes.rs
+    assert_eq!(refs.len(), 2);
+    assert!(refs.iter().any(|r| r.file == "src/routes.rs"
+        && r.enclosing_symbol.as_deref() == Some("handle_login")));
+    assert!(!refs.iter().any(|r| r.line_text.contains("comment")));
+    assert!(!refs.iter().any(|r| r.line_text.contains("string literal")));
+}
+
+#[test]
+fn atomic_multi_file_batch_aborts_cleanly_on_any_failure() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let orig_a = "pub fn one() -> i32 {\n    1\n}\n";
+    let orig_b = "pub fn two() -> i32 {\n    2\n}\n";
+    fs::write(&a, orig_a).unwrap();
+    fs::write(&b, orig_b).unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let id_a = engine.read_symbol("a.rs::one").unwrap().symbol.id;
+    let id_b = engine.read_symbol("b.rs::two").unwrap().symbol.id;
+
+    // Second edit has a syntax error -> NEITHER a.rs NOR b.rs may be modified
+    let err = engine
+        .edit_batch(
+            &[
+                BatchEditSpec {
+                    target: id_a.clone(),
+                    replacement: "pub fn one() -> i32 {\n    10\n}".into(),
+                },
+                BatchEditSpec {
+                    target: id_b.clone(),
+                    replacement: "pub fn two() -> i32 { broken".into(),
+                },
+            ],
+            "claude-code",
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, GateError::SyntaxError { .. }));
+    assert_eq!(fs::read_to_string(&a).unwrap(), orig_a);
+    assert_eq!(fs::read_to_string(&b).unwrap(), orig_b);
+
+    // Valid batch succeeds atomically across both files and rolls back cleanly
+    let batch = engine
+        .edit_batch(
+            &[
+                BatchEditSpec {
+                    target: id_a,
+                    replacement: "pub fn one() -> i32 {\n    10\n}".into(),
+                },
+                BatchEditSpec {
+                    target: id_b,
+                    replacement: "pub fn two() -> i32 {\n    20\n}".into(),
+                },
+            ],
+            "claude-code",
+            false,
+        )
+        .unwrap();
+    assert_eq!(batch.files_modified, 2);
+    assert!(fs::read_to_string(&a).unwrap().contains("10"));
+    assert!(fs::read_to_string(&b).unwrap().contains("20"));
+
+    engine.rollback_batch(&batch.batch_id, "cli").unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), orig_a);
+    assert_eq!(fs::read_to_string(&b).unwrap(), orig_b);
+}
+
+#[test]
+fn delete_symbol_and_rollback_restore() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("util.rs");
+    let orig = "pub fn keep() -> i32 {\n    1\n}\n\npub fn obsolete() -> i32 {\n    2\n}\n";
+    fs::write(&file_path, orig).unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let id = engine.read_symbol("util.rs::obsolete").unwrap().symbol.id;
+
+    let receipt = engine.delete_symbol(&id, "codex-cli", false).unwrap();
+    let after_del = fs::read_to_string(&file_path).unwrap();
+    assert!(after_del.contains("pub fn keep()"));
+    assert!(!after_del.contains("obsolete"));
+
+    engine.rollback_tx(&receipt.tx_id, "cli", false).unwrap();
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
+}
+
+#[test]
+fn verify_gate_auto_rolls_back_on_failed_command() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("check.rs");
+    let orig = "pub fn value() -> i32 {\n    1\n}\n";
+    fs::write(&file_path, orig).unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let id = engine.read_symbol("check.rs::value").unwrap().symbol.id;
+
+    #[cfg(unix)]
+    let fail_cmd = "echo 'type mismatch' >&2; exit 1";
+    #[cfg(windows)]
+    let fail_cmd = "echo type mismatch 1>&2 & exit /b 1";
+
+    let err = engine
+        .edit_symbol_verified(
+            &id,
+            "pub fn value() -> i32 {\n    99\n}",
+            "deepseek-v4",
+            false,
+            fail_cmd,
+        )
+        .unwrap_err();
+
+    assert!(matches!(err, GateError::VerifyFailed { .. }));
+    // File on disk must be automatically restored to original
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
 }
