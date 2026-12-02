@@ -31,6 +31,13 @@
 
 ## Build & Install
 
+### Via Node.js / npm (no Rust toolchain required)
+```bash
+npx symgraft doctor
+npm install -g symgraft
+```
+
+### Via Cargo (from source)
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
