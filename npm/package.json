@@ -1,0 +1,32 @@
+{
+  "name": "symgraft",
+  "version": "0.3.0",
+  "description": "Transactional AST edit engine and multi-agent symbol-lease daemon in Rust for Claude Code, Codex CLI, Antigravity, OpenCode, DeepSeek, Kimi, Qwen & GLM",
+  "license": "MIT",
+  "author": "seedfunded",
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "tree-sitter",
+    "ast",
+    "claude-code",
+    "codex",
+    "multi-agent",
+    "rust",
+    "cli"
+  ],
+  "bin": {
+    "symgraft": "./bin/symgraft.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/install.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
