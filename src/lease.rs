@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::SymbolTarget;
-use crate::engine::{EditReceipt, GateEngine};
+use crate::engine::{BatchEditSpec, BatchReceipt, EditReceipt, GateEngine};
 use crate::error::{GateError, Result};
 use crate::journal::now_ms;
 
@@ -230,6 +230,20 @@ pub enum DaemonRequest {
         replacement: String,
         agent_id: String,
         allow_syntax_error: bool,
+        #[serde(default)]
+        verify_cmd: Option<String>,
+    },
+    ApplyBatch {
+        edits: Vec<BatchEditSpec>,
+        agent_id: String,
+        allow_syntax_error: bool,
+        #[serde(default)]
+        verify_cmd: Option<String>,
+    },
+    DeleteSymbol {
+        target: String,
+        agent_id: String,
+        allow_syntax_error: bool,
     },
     InsertAfter {
         target: String,
@@ -245,6 +259,10 @@ pub enum DaemonRequest {
         tx_id: String,
         agent_id: String,
         force_file: bool,
+    },
+    RollbackBatch {
+        batch_id: String,
+        agent_id: String,
     },
 }
 
@@ -265,6 +283,12 @@ pub enum DaemonResponse {
     },
     Receipt {
         receipt: EditReceipt,
+    },
+    BatchReceipt {
+        receipt: BatchReceipt,
+    },
+    Receipts {
+        receipts: Vec<EditReceipt>,
     },
     Error {
         message: String,
@@ -381,6 +405,101 @@ impl DaemonState {
                 replacement,
                 agent_id,
                 allow_syntax_error,
+                verify_cmd,
+            } => {
+                let parsed = match SymbolTarget::parse(&target) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return DaemonResponse::Error {
+                            message: e.to_string(),
+                        }
+                    }
+                };
+                {
+                    let mut table = lock_unpoisoned(&self.leases);
+                    if let Err(e) =
+                        table.check_write_allowed(&parsed.file, &parsed.symbol, &agent_id)
+                    {
+                        return DaemonResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                }
+                let file_lock = self.file_mutex(&parsed.file);
+                let _guard = lock_unpoisoned(&file_lock);
+                let res = if let Some(cmd) = verify_cmd {
+                    self.engine.edit_symbol_verified(
+                        &target,
+                        &replacement,
+                        &agent_id,
+                        allow_syntax_error,
+                        &cmd,
+                    )
+                } else {
+                    self.engine
+                        .edit_symbol(&target, &replacement, &agent_id, allow_syntax_error)
+                };
+                match res {
+                    Ok(receipt) => DaemonResponse::Receipt { receipt },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonRequest::ApplyBatch {
+                edits,
+                agent_id,
+                allow_syntax_error,
+                verify_cmd,
+            } => {
+                let mut parsed_targets = Vec::with_capacity(edits.len());
+                for spec in &edits {
+                    match SymbolTarget::parse(&spec.target) {
+                        Ok(p) => parsed_targets.push(p),
+                        Err(e) => {
+                            return DaemonResponse::Error {
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut table = lock_unpoisoned(&self.leases);
+                    for p in &parsed_targets {
+                        if let Err(e) = table.check_write_allowed(&p.file, &p.symbol, &agent_id) {
+                            return DaemonResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                }
+                // Acquire per-file locks in sorted order to guarantee deadlock freedom
+                let mut unique_files: Vec<String> =
+                    parsed_targets.iter().map(|p| p.file.clone()).collect();
+                unique_files.sort();
+                unique_files.dedup();
+                let locks: Vec<Arc<Mutex<()>>> =
+                    unique_files.iter().map(|f| self.file_mutex(f)).collect();
+                let _guards: Vec<MutexGuard<'_, ()>> =
+                    locks.iter().map(|m| lock_unpoisoned(m)).collect();
+
+                let res = if let Some(cmd) = verify_cmd {
+                    self.engine
+                        .edit_batch_verified(&edits, &agent_id, allow_syntax_error, &cmd)
+                } else {
+                    self.engine.edit_batch(&edits, &agent_id, allow_syntax_error)
+                };
+                match res {
+                    Ok(receipt) => DaemonResponse::BatchReceipt { receipt },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonRequest::DeleteSymbol {
+                target,
+                agent_id,
+                allow_syntax_error,
             } => {
                 let parsed = match SymbolTarget::parse(&target) {
                     Ok(p) => p,
@@ -404,7 +523,7 @@ impl DaemonState {
                 let _guard = lock_unpoisoned(&file_lock);
                 match self
                     .engine
-                    .edit_symbol(&target, &replacement, &agent_id, allow_syntax_error)
+                    .delete_symbol(&target, &agent_id, allow_syntax_error)
                 {
                     Ok(receipt) => DaemonResponse::Receipt { receipt },
                     Err(e) => DaemonResponse::Error {
@@ -476,6 +595,14 @@ impl DaemonState {
                     message: e.to_string(),
                 },
             },
+            DaemonRequest::RollbackBatch { batch_id, agent_id } => {
+                match self.engine.rollback_batch(&batch_id, &agent_id) {
+                    Ok(receipts) => DaemonResponse::Receipts { receipts },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 }
