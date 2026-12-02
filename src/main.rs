@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use symgraft::engine::GateEngine;
+use symgraft::engine::{BatchEditSpec, GateEngine};
 use symgraft::integrate::{render_config, write_default_files, AgentPlatform};
 use symgraft::lease::{run_daemon_foreground, DaemonRequest, DaemonResponse, LeaseClient};
 use symgraft::mcp::McpServer;
@@ -37,12 +37,19 @@ enum Commands {
         /// Optional relative file or directory to scan
         path: Option<String>,
     },
+    /// Zero-LSP AST-aware reference finder across the workspace (skips comments and strings)
+    Refs {
+        /// Symbol name to find references for (e.g. verify_token)
+        symbol: String,
+        /// Optional relative file or directory filter
+        path: Option<String>,
+    },
     /// Read a single symbol's exact source code and current hash
     Read {
         /// Target symbol: <file>::<symbol> or <file>::<symbol>@<hash>
         target: String,
     },
-    /// Transactionally replace an AST symbol with syntax gating and journaling
+    /// Transactionally replace an AST symbol with syntax gating, optional --verify, and journaling
     Edit {
         /// Target symbol: <file>::<symbol> or <file>::<symbol>@<hash>
         target: String,
@@ -64,6 +71,38 @@ enum Commands {
         /// Validate syntax and preview symbol diff without modifying disk
         #[arg(long)]
         dry_run: bool,
+        /// Run verification shell command after edit; auto-rollback if it exits non-zero
+        #[arg(long)]
+        verify: Option<String>,
+    },
+    /// Atomically apply a JSON batch of AST edits across multiple files
+    Batch {
+        /// JSON file containing [{"target": "...", "replacement": "..."}, ...]
+        #[arg(long, conflicts_with = "stdin")]
+        file: Option<PathBuf>,
+        /// Read batch JSON array from stdin
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Agent identifier recorded in journal and checked against active leases
+        #[arg(long, default_value = "cli")]
+        agent: String,
+        /// Allow edits that introduce tree-sitter syntax errors
+        #[arg(long)]
+        allow_syntax_error: bool,
+        /// Run verification shell command after batch; auto-rollback entire batch on failure
+        #[arg(long)]
+        verify: Option<String>,
+    },
+    /// Safely delete an AST symbol with hash verification, syntax gate, and journaling
+    Delete {
+        /// Target symbol: <file>::<symbol> or <file>::<symbol>@<hash>
+        target: String,
+        /// Agent identifier recorded in journal and checked against active leases
+        #[arg(long, default_value = "cli")]
+        agent: String,
+        /// Allow deletion even if it introduces syntax errors
+        #[arg(long)]
+        allow_syntax_error: bool,
     },
     /// Insert a code snippet immediately after an anchor AST symbol
     Insert {
@@ -80,13 +119,16 @@ enum Commands {
         #[arg(long)]
         allow_syntax_error: bool,
     },
-    /// Surgically roll back a single symbol or transaction ID
+    /// Surgically roll back a single symbol, transaction ID, or cross-file batch ID
     Rollback {
         /// Symbol target (<file>::<symbol>) when rolling back latest symbol edit
         target: Option<String>,
         /// Specific transaction ID (e.g. tx-000001)
         #[arg(long)]
         tx: Option<String>,
+        /// Specific cross-file batch ID (e.g. batch-000005)
+        #[arg(long)]
+        batch: Option<String>,
         /// Restore full file snapshot instead of surgical symbol restore
         #[arg(long)]
         force_file: bool,
@@ -189,6 +231,25 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+        Commands::Refs { symbol, path } => {
+            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+            let refs = engine
+                .find_references(&symbol, path.as_deref())
+                .map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&refs).map_err(|e| e.to_string())?
+                );
+            } else if refs.is_empty() {
+                println!("no AST references found for '{symbol}'");
+            } else {
+                for r in refs {
+                    let owner = r.enclosing_id.as_deref().unwrap_or("<top-level>");
+                    println!("{}:{}:{}  [{}]  {}", r.file, r.line, r.column, owner, r.line_text);
+                }
+            }
+        }
         Commands::Read { target } => {
             let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
             let res = engine.read_symbol(&target).map_err(|e| e.to_string())?;
@@ -213,6 +274,7 @@ fn run(cli: Cli) -> Result<(), String> {
             agent,
             allow_syntax_error,
             dry_run,
+            verify,
         } => {
             let replacement = read_payload(code, file, stdin)?;
             if dry_run {
@@ -232,6 +294,96 @@ fn run(cli: Cli) -> Result<(), String> {
                         replacement,
                         agent_id: agent,
                         allow_syntax_error,
+                        verify_cmd: verify,
+                    })
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Receipt { receipt } => receipt,
+                    DaemonResponse::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected daemon response: {other:?}")),
+                }
+            } else {
+                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                if let Some(cmd) = verify {
+                    engine
+                        .edit_symbol_verified(&target, &replacement, &agent, allow_syntax_error, &cmd)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    engine
+                        .edit_symbol(&target, &replacement, &agent, allow_syntax_error)
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            print_receipt(&receipt, cli.json)?;
+        }
+        Commands::Batch {
+            file,
+            stdin,
+            agent,
+            allow_syntax_error,
+            verify,
+        } => {
+            let raw = read_payload(None, file, stdin)?;
+            let edits: Vec<BatchEditSpec> =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid batch JSON: {e}"))?;
+            let client = LeaseClient::for_workspace(&cli.workspace);
+            let receipt = if client.is_running() {
+                match client
+                    .send(&DaemonRequest::ApplyBatch {
+                        edits,
+                        agent_id: agent,
+                        allow_syntax_error,
+                        verify_cmd: verify,
+                    })
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::BatchReceipt { receipt } => receipt,
+                    DaemonResponse::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected daemon response: {other:?}")),
+                }
+            } else {
+                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                if let Some(cmd) = verify {
+                    engine
+                        .edit_batch_verified(&edits, &agent, allow_syntax_error, &cmd)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    engine
+                        .edit_batch(&edits, &agent, allow_syntax_error)
+                        .map_err(|e| e.to_string())?
+                }
+            };
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}  committed {} edit(s) across {} file(s)  [agent: {}]",
+                    receipt.batch_id,
+                    receipt.receipts.len(),
+                    receipt.files_modified,
+                    receipt.agent_id
+                );
+                for r in &receipt.receipts {
+                    println!("  {}  {}  ({} -> {})", r.tx_id, r.new_id, r.before_hash, r.after_hash);
+                }
+            }
+        }
+        Commands::Delete {
+            target,
+            agent,
+            allow_syntax_error,
+        } => {
+            let client = LeaseClient::for_workspace(&cli.workspace);
+            let receipt = if client.is_running() {
+                match client
+                    .send(&DaemonRequest::DeleteSymbol {
+                        target,
+                        agent_id: agent,
+                        allow_syntax_error,
                     })
                     .map_err(|e| e.to_string())?
                 {
@@ -242,7 +394,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
                 engine
-                    .edit_symbol(&target, &replacement, &agent, allow_syntax_error)
+                    .delete_symbol(&target, &agent, allow_syntax_error)
                     .map_err(|e| e.to_string())?
             };
             print_receipt(&receipt, cli.json)?;
@@ -282,10 +434,44 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Rollback {
             target,
             tx,
+            batch,
             force_file,
             agent,
             dry_run,
         } => {
+            if let Some(batch_id) = batch {
+                let client = LeaseClient::for_workspace(&cli.workspace);
+                let receipts = if client.is_running() {
+                    match client
+                        .send(&DaemonRequest::RollbackBatch {
+                            batch_id,
+                            agent_id: agent,
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Receipts { receipts } => receipts,
+                        DaemonResponse::Error { message } => return Err(message),
+                        other => return Err(format!("unexpected daemon response: {other:?}")),
+                    }
+                } else {
+                    let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                    engine
+                        .rollback_batch(&batch_id, &agent)
+                        .map_err(|e| e.to_string())?
+                };
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipts).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    for r in &receipts {
+                        print_receipt(r, false)?;
+                    }
+                }
+                return Ok(());
+            }
+
             if dry_run {
                 let target = target
                     .ok_or_else(|| "--dry-run rollback currently requires <TARGET>".to_string())?;
@@ -338,7 +524,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .map_err(|e| e.to_string())?
                 }
             } else {
-                return Err("provide either <TARGET> or --tx <TX_ID>".to_string());
+                return Err("provide <TARGET>, --tx <TX_ID>, or --batch <BATCH_ID>".to_string());
             };
             print_receipt(&receipt, cli.json)?;
         }
@@ -352,9 +538,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             } else {
                 for rec in records {
+                    let batch_tag = rec
+                        .batch_id
+                        .as_deref()
+                        .map(|b| format!(" [{b}]"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  {:<15} {:<14} {}::{}  {} -> {}",
+                        "{}{}  {:<15} {:<14} {}::{}  {} -> {}",
                         rec.tx_id,
+                        batch_tag,
                         rec.agent_id,
                         format!("{:?}", rec.action).to_lowercase(),
                         rec.file,
@@ -614,7 +806,7 @@ fn read_payload(
             .map_err(|e| format!("failed to read stdin: {e}"))?;
         return Ok(buf);
     }
-    Err("provide replacement code via --code, --file, or --stdin".to_string())
+    Err("provide payload via --code, --file, or --stdin".to_string())
 }
 
 fn print_receipt(receipt: &symgraft::engine::EditReceipt, as_json: bool) -> Result<(), String> {

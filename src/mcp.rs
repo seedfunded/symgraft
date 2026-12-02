@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::engine::GateEngine;
+use crate::engine::{BatchEditSpec, GateEngine};
 use crate::error::Result;
 use crate::lease::{DaemonRequest, DaemonResponse, LeaseClient};
 
@@ -56,7 +56,6 @@ impl McpServer {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
-        // JSON-RPC notifications have no id and expect no response
         if id.is_none() && method.starts_with("notifications/") {
             return None;
         }
@@ -143,6 +142,14 @@ impl McpServer {
                 let symbols = engine.index_workspace(path).map_err(|e| e.to_string())?;
                 serde_json::to_value(symbols).map_err(|e| e.to_string())
             }
+            "ast_refs" => {
+                let symbol = req_str(args, "symbol")?;
+                let path = args.get("path").and_then(Value::as_str);
+                let refs = engine
+                    .find_references(symbol, path)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(refs).map_err(|e| e.to_string())
+            }
             "ast_read" => {
                 let target = req_str(args, "target")?;
                 let res = engine.read_symbol(target).map_err(|e| e.to_string())?;
@@ -155,12 +162,96 @@ impl McpServer {
                     .get("allow_syntax_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let verify_cmd = args
+                    .get("verify_cmd")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
 
                 if client.is_running() {
                     match client
                         .send(&DaemonRequest::ApplyEdit {
                             target,
                             replacement,
+                            agent_id,
+                            allow_syntax_error,
+                            verify_cmd,
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Receipt { receipt } => {
+                            serde_json::to_value(receipt).map_err(|e| e.to_string())
+                        }
+                        DaemonResponse::Error { message } => Err(message),
+                        other => Err(format!("unexpected daemon response: {other:?}")),
+                    }
+                } else {
+                    let receipt = if let Some(cmd) = verify_cmd {
+                        engine.edit_symbol_verified(
+                            &target,
+                            &replacement,
+                            &agent_id,
+                            allow_syntax_error,
+                            &cmd,
+                        )
+                    } else {
+                        engine.edit_symbol(&target, &replacement, &agent_id, allow_syntax_error)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(receipt).map_err(|e| e.to_string())
+                }
+            }
+            "ast_batch" => {
+                let raw_edits = args
+                    .get("edits")
+                    .ok_or_else(|| "missing required array argument 'edits'".to_string())?;
+                let edits: Vec<BatchEditSpec> =
+                    serde_json::from_value(raw_edits.clone()).map_err(|e| e.to_string())?;
+                let allow_syntax_error = args
+                    .get("allow_syntax_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let verify_cmd = args
+                    .get("verify_cmd")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+
+                if client.is_running() {
+                    match client
+                        .send(&DaemonRequest::ApplyBatch {
+                            edits,
+                            agent_id,
+                            allow_syntax_error,
+                            verify_cmd,
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::BatchReceipt { receipt } => {
+                            serde_json::to_value(receipt).map_err(|e| e.to_string())
+                        }
+                        DaemonResponse::Error { message } => Err(message),
+                        other => Err(format!("unexpected daemon response: {other:?}")),
+                    }
+                } else {
+                    let receipt = if let Some(cmd) = verify_cmd {
+                        engine.edit_batch_verified(&edits, &agent_id, allow_syntax_error, &cmd)
+                    } else {
+                        engine.edit_batch(&edits, &agent_id, allow_syntax_error)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(receipt).map_err(|e| e.to_string())
+                }
+            }
+            "ast_delete" => {
+                let target = req_str(args, "target")?.to_string();
+                let allow_syntax_error = args
+                    .get("allow_syntax_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if client.is_running() {
+                    match client
+                        .send(&DaemonRequest::DeleteSymbol {
+                            target,
                             agent_id,
                             allow_syntax_error,
                         })
@@ -174,7 +265,7 @@ impl McpServer {
                     }
                 } else {
                     let receipt = engine
-                        .edit_symbol(&target, &replacement, &agent_id, allow_syntax_error)
+                        .delete_symbol(&target, &agent_id, allow_syntax_error)
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(receipt).map_err(|e| e.to_string())
                 }
@@ -215,7 +306,28 @@ impl McpServer {
                     .get("force_file")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if let Some(tx_id) = args.get("tx_id").and_then(Value::as_str) {
+                if let Some(batch_id) = args.get("batch_id").and_then(Value::as_str) {
+                    if client.is_running() {
+                        match client
+                            .send(&DaemonRequest::RollbackBatch {
+                                batch_id: batch_id.to_string(),
+                                agent_id,
+                            })
+                            .map_err(|e| e.to_string())?
+                        {
+                            DaemonResponse::Receipts { receipts } => {
+                                serde_json::to_value(receipts).map_err(|e| e.to_string())
+                            }
+                            DaemonResponse::Error { message } => Err(message),
+                            other => Err(format!("unexpected daemon response: {other:?}")),
+                        }
+                    } else {
+                        let receipts = engine
+                            .rollback_batch(batch_id, &agent_id)
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(receipts).map_err(|e| e.to_string())
+                    }
+                } else if let Some(tx_id) = args.get("tx_id").and_then(Value::as_str) {
                     if client.is_running() {
                         match client
                             .send(&DaemonRequest::RollbackTx {
@@ -328,6 +440,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "ast_refs",
+            "description": "Zero-LSP AST-aware reference finder across the workspace. Skips comments and string literals and returns each call site with its enclosing <file>::<symbol>@<hash>.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Symbol name to find references for (e.g. verify_token or AuthService::verify_token)" },
+                    "path": { "type": "string", "description": "Optional relative file or directory filter" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
             "name": "ast_read",
             "description": "Read a single AST symbol's exact source code and current hash without loading the whole file.",
             "inputSchema": {
@@ -340,16 +464,54 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ast_edit",
-            "description": "Transactionally replace an AST symbol by <file>::<symbol>@<hash>. Verifies hash freshness, validates full-file tree-sitter syntax in memory before writing, respects multi-agent symbol leases, and journals the edit for surgical rollback.",
+            "description": "Transactionally replace an AST symbol by <file>::<symbol>@<hash>. Verifies hash freshness, validates full-file tree-sitter syntax in memory before writing, respects multi-agent symbol leases, optionally runs a verify_cmd with automatic rollback on failure, and journals the edit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "Symbol target with optional optimistic hash: <file>::<symbol>@<hash>" },
                     "replacement": { "type": "string", "description": "Complete replacement source code for the symbol" },
-                    "agent_id": { "type": "string", "description": "Caller agent identifier (e.g. claude-code, codex, deepseek, antigravity)" },
-                    "allow_syntax_error": { "type": "boolean", "description": "Bypass in-memory tree-sitter syntax gate (default: false)" }
+                    "agent_id": { "type": "string" },
+                    "allow_syntax_error": { "type": "boolean" },
+                    "verify_cmd": { "type": "string", "description": "Optional shell command (e.g. 'cargo check') — auto-rolls back if it exits non-zero" }
                 },
                 "required": ["target", "replacement"]
+            }
+        },
+        {
+            "name": "ast_batch",
+            "description": "Atomically apply multiple AST symbol edits across one or more files. Validates ALL hashes, leases, and full-file tree-sitter syntax in memory before touching disk; optionally runs verify_cmd and auto-rolls back the entire batch on failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" }
+                            },
+                            "required": ["target", "replacement"]
+                        }
+                    },
+                    "agent_id": { "type": "string" },
+                    "allow_syntax_error": { "type": "boolean" },
+                    "verify_cmd": { "type": "string" }
+                },
+                "required": ["edits"]
+            }
+        },
+        {
+            "name": "ast_delete",
+            "description": "Safely delete an AST symbol with hash verification, in-memory syntax gating, lease checks, and journaling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "agent_id": { "type": "string" },
+                    "allow_syntax_error": { "type": "boolean" }
+                },
+                "required": ["target"]
             }
         },
         {
@@ -358,8 +520,8 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Anchor symbol: <file>::<symbol> or <file>::<symbol>@<hash>" },
-                    "snippet": { "type": "string", "description": "Code snippet to insert after the anchor symbol" },
+                    "target": { "type": "string" },
+                    "snippet": { "type": "string" },
                     "agent_id": { "type": "string" },
                     "allow_syntax_error": { "type": "boolean" }
                 },
@@ -368,13 +530,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ast_rollback",
-            "description": "Surgically roll back a single symbol (or transaction ID) without reverting edits to other symbols in the same file.",
+            "description": "Surgically roll back a single symbol, transaction ID, or entire cross-file batch ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Symbol to roll back: <file>::<symbol>" },
-                    "tx_id": { "type": "string", "description": "Optional specific transaction ID (e.g. tx-000003)" },
-                    "force_file": { "type": "boolean", "description": "Restore entire file blob instead of surgical symbol restore" },
+                    "target": { "type": "string" },
+                    "tx_id": { "type": "string" },
+                    "batch_id": { "type": "string" },
+                    "force_file": { "type": "boolean" },
                     "agent_id": { "type": "string" }
                 }
             }
