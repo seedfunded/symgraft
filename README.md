@@ -2,23 +2,22 @@
 
 **Transactional AST edit engine and multi-agent symbol-lease daemon in Rust.**
 
-`symgraft` replaces fragile text patching (`str_replace` / `apply_patch`) and heavy `git worktree` duplication with a single static Rust binary that works across **Claude Code**, **OpenAI Codex CLI**, **Antigravity / Gemini CLI**, **OpenCode**, **DeepSeek harness**, **Kimi**, **Qwen**, and **GLM**.
+`symgraft` replaces fragile text patching (`str_replace` / `apply_patch`), heavy `git worktree` duplication, and slow LSP startups with a single static Rust binary that works across **Claude Code**, **OpenAI Codex CLI**, **Antigravity / Gemini CLI**, **OpenCode**, **DeepSeek harness**, **Kimi**, **Qwen**, and **GLM**.
 
 <p align="center">
-  <img src="./assets/hero-architecture.svg" alt="symgraft architecture diagram" width="100%" />
+  <img src="./assets/hero-architecture.svg" alt="symgraft editorial overview" width="100%" />
 </p>
 
-## Why symgraft
+## What Separates symgraft
 
-<p align="center">
-  <img src="./assets/before-after.svg" alt="Traditional str_replace and git worktrees versus symgraft" width="100%" />
-</p>
-
-- **Content-addressed AST editing:** Targets symbols by `<file>::<symbol>@<hash>` using `tree-sitter` instead of brittle line numbers or whitespace-sensitive diffs.
-- **Same-file multi-agent concurrency:** A local daemon (`0600` Unix socket on macOS/Linux; token-authenticated `127.0.0.1` loopback on Windows) grants sub-millisecond AST symbol leases so multiple agents edit sibling functions in the same file concurrently.
-- **In-memory syntax gate & dry-run diffs:** Every edit is spliced and parsed with `tree-sitter` in memory before touching disk. Use `--dry-run` to preview the exact diff first.
-- **Surgical symbol rollback:** Every transaction is stored in `.symgraft/` (`0700` on Unix) with O(1) sequence tracking and content-addressed blobs so you can roll back one symbol without touching sibling edits.
-- **Hardened by default:** Canonical symlink-escape blocking, 16 MiB bounded IPC reads, poison-safe locking, bounded daemon concurrency (64 workers), multi-core parallel indexing, and zero telemetry or outbound network calls.
+| Capability | Raw `str_replace` / `apply_patch` | Heavy LSP Toolkits | `symgraft` (Rust) |
+| :--- | :--- | :--- | :--- |
+| **Edit addressing** | Fragile whitespace / line-number matching | Requires language server warmup | Content-addressed AST IDs (`file::symbol@hash`) in <1ms |
+| **Same-file multi-agent edits** | Clobbers or requires full `git worktree` copies | No multi-agent locking | Sub-ms hierarchical AST symbol leases on one working tree |
+| **Multi-file refactors** | Partial failures leave repo half-broken | Separate edits per file | **Atomic `batch`** (all-or-nothing across files + 1-command batch rollback) |
+| **Type & test safety** | Broken code lands on disk | Diagnostics only | **In-memory `tree-sitter` gate + `--verify` auto-rollback** |
+| **Reference discovery** | `grep` hits comments & strings | Heavy LSP process | **Zero-LSP parallel AST `refs`** skipping comments & strings |
+| **Undo granularity** | Coarse `git checkout` nukes sibling work | File-level undo | **Surgical single-symbol & batch rollback** |
 
 ## Supported Languages
 
@@ -30,69 +29,54 @@
 | JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx` | `function`, `class`, methods, top-level arrow functions |
 | Go | `.go` | `func`, receiver methods (`Receiver::Method`), `type` |
 
-## Installation
-
-```bash
-cargo install --path .
-```
-
-Or build and verify from source:
+## Build & Install
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo install --path .
 ```
 
 ## Quick Start
 
-### 1. Check workspace & daemon health
-```bash
-symgraft doctor
-```
-
-### 2. Index symbols with content-addressed IDs
+### 1. Index symbols & find noise-free AST references
 ```bash
 symgraft index src/
+symgraft refs verify_token
 ```
 
-### 3. Preview & apply a transactional symbol edit
+### 2. Preview, edit & auto-verify with automatic rollback
 ```bash
 symgraft read src/auth.rs::verify_token
 symgraft edit src/auth.rs::verify_token@a3f9c2d1 --dry-run --code 'pub fn verify_token(t: &str) -> bool { t.len() >= 16 }'
-symgraft edit src/auth.rs::verify_token@a3f9c2d1 --agent claude-code --code 'pub fn verify_token(t: &str) -> bool { t.len() >= 16 }'
+symgraft edit src/auth.rs::verify_token@a3f9c2d1 --verify "cargo check" --agent claude-code --code 'pub fn verify_token(t: &str) -> bool { t.len() >= 16 }'
 ```
 
-### 4. Run the local multi-agent symbol-lease daemon
+### 3. Atomic multi-file batch refactor (all-or-nothing)
+```bash
+symgraft batch --file refactor.json --verify "cargo test" --agent claude-code
+symgraft rollback --batch batch-000014
+```
+
+### 4. Multi-agent symbol-lease daemon (same file, zero worktrees)
 ```bash
 symgraft daemon start
-symgraft daemon status
-symgraft daemon stop
-```
-
-Coordinate sibling edits in the same file across different agents:
-```bash
 symgraft lease acquire src/auth.rs login --agent claude-code
 symgraft lease acquire src/auth.rs logout --agent deepseek-v4
-symgraft lease list
+symgraft doctor
 ```
 
-### 5. Surgically roll back one symbol (preserving sibling edits)
+### 5. Surgical single-symbol rollback & delete
 ```bash
-symgraft history
-symgraft rollback src/auth.rs::verify_token --dry-run
-symgraft rollback src/auth.rs::verify_token
+symgraft delete src/util.rs::obsolete_helper@9c12ab00
+symgraft rollback src/auth.rs::login
 ```
 
 ## Agent Integrations (MCP + `AGENTS.md`)
 
-Print configs for every supported coding agent:
+Print configs for every coding agent or scaffold `.mcp.json` and `AGENTS.md` directly:
 ```bash
 symgraft init --agent all
-```
-
-Scaffold `.mcp.json` and `AGENTS.md` in your workspace:
-```bash
 symgraft init --write
 ```
 
@@ -116,20 +100,29 @@ args = ["mcp", "--agent", "codex-cli"]
 ```
 
 ### Antigravity / Gemini CLI / OpenCode / DeepSeek / Kimi / Qwen / GLM
-Run `symgraft mcp --agent <name>` as a local stdio MCP server, or invoke `symgraft` directly from any shell-capable agent harness with `--json` output.
+Run `symgraft mcp --agent <name>` as a local stdio MCP server, or call `symgraft` from any shell-capable agent harness with `--json` output.
 
-## MCP Tools Exposed
+## MCP Tools Exposed (11)
 
 | Tool | Purpose |
 | :--- | :--- |
 | `ast_index` | List symbols in a file or workspace with `<file>::<symbol>@<hash>` IDs |
+| `ast_refs` | Zero-LSP AST-aware reference finder skipping comments and string literals |
 | `ast_read` | Read one symbol's exact source without loading the entire file |
-| `ast_edit` | Replace a symbol with hash check, in-memory syntax gate, lease check, and journal |
+| `ast_edit` | Replace a symbol with hash check, syntax gate, optional `verify_cmd` auto-rollback, and journal |
+| `ast_batch` | Atomically edit multiple symbols across multiple files (all-or-nothing) with optional `verify_cmd` |
+| `ast_delete` | Safely delete a symbol with hash check, syntax gate, and rollback journal |
 | `ast_insert` | Insert new code immediately after an anchor symbol |
-| `ast_rollback` | Surgically roll back one symbol or transaction ID |
+| `ast_rollback` | Surgically roll back one symbol, transaction ID, or cross-file batch ID |
 | `ast_lease_acquire` | Acquire an exclusive AST symbol lease from the local daemon |
 | `ast_lease_release` | Release a held symbol lease |
 | `ast_lease_list` | Inspect all active leases across concurrent agents |
+
+## Security & Reliability
+
+- **Symlink-escape guard:** Canonicalizes all paths strictly inside the workspace root.
+- **Cross-OS local IPC:** `0600` Unix domain socket on macOS/Linux; token-authenticated `127.0.0.1` loopback on Windows.
+- **Bounded under pressure:** 16 MiB IPC read cap, 64-worker concurrency cap, poison-safe mutex recovery, deadlock-free sorted multi-file locking, O(1) journal sequence counter, and zero telemetry or outbound network calls.
 
 ## License
 
