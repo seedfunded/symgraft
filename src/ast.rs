@@ -1,0 +1,341 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tree_sitter::{Node, Parser, Tree};
+
+use crate::error::{GateError, Result};
+use crate::lang::SupportedLanguage;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolInfo {
+    /// Canonical content-addressed symbol ID: `<file>::<qualified_name>@<hash>`
+    pub id: String,
+    pub file: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub hash: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolTarget {
+    pub file: String,
+    pub symbol: String,
+    pub expected_hash: Option<String>,
+}
+
+impl SymbolTarget {
+    /// Parses `<file>::<symbol>` or `<file>::<symbol>@<hash>`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let (file, rest) = raw
+            .split_once("::")
+            .ok_or_else(|| GateError::InvalidTarget(raw.to_string()))?;
+
+        if file.is_empty() || rest.is_empty() {
+            return Err(GateError::InvalidTarget(raw.to_string()));
+        }
+
+        let (symbol, expected_hash) = match rest.rsplit_once('@') {
+            Some((sym, hash)) if !sym.is_empty() && !hash.is_empty() => {
+                (sym.to_string(), Some(hash.to_string()))
+            }
+            Some(_) => return Err(GateError::InvalidTarget(raw.to_string())),
+            None => (rest.to_string(), None),
+        };
+
+        Ok(Self {
+            file: file.replace('\\', "/"),
+            symbol,
+            expected_hash,
+        })
+    }
+}
+
+pub fn short_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn full_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in &digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn parse_source(lang: SupportedLanguage, source: &str, path: &Path) -> Result<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&lang.ts_language())
+        .map_err(|e| GateError::ParserInit(e.to_string()))?;
+    parser
+        .parse(source, None)
+        .ok_or_else(|| GateError::ParseFailed(path.to_path_buf()))
+}
+
+pub fn validate_syntax(lang: SupportedLanguage, source: &str, rel_file: &str) -> Result<()> {
+    let tree = parse_source(lang, source, Path::new(rel_file))?;
+    let root = tree.root_node();
+    if !root.has_error() {
+        return Ok(());
+    }
+
+    let mut errors = Vec::new();
+    collect_syntax_errors(root, &mut errors, 5);
+    let details = if errors.is_empty() {
+        "tree-sitter reported a syntax error".to_string()
+    } else {
+        errors.join("; ")
+    };
+
+    Err(GateError::SyntaxError {
+        file: rel_file.to_string(),
+        details,
+    })
+}
+
+fn collect_syntax_errors(node: Node<'_>, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    if node.is_error() || node.is_missing() {
+        let start = node.start_position();
+        let kind = if node.is_missing() {
+            format!("missing '{}'", node.kind())
+        } else {
+            "unexpected syntax".to_string()
+        };
+        out.push(format!("line {} col {}: {}", start.row + 1, start.column + 1, kind));
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.has_error() {
+            collect_syntax_errors(child, out, limit);
+        }
+    }
+}
+
+pub fn extract_symbols(
+    lang: SupportedLanguage,
+    source: &str,
+    rel_file: &str,
+) -> Result<Vec<SymbolInfo>> {
+    let tree = parse_source(lang, source, Path::new(rel_file))?;
+    let mut raw_symbols = Vec::new();
+    let mut scope_stack = Vec::new();
+    visit_node(
+        lang,
+        tree.root_node(),
+        source.as_bytes(),
+        rel_file,
+        &mut scope_stack,
+        &mut raw_symbols,
+    );
+
+    // Ensure every qualified name in the file is deterministically unique
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for sym in &mut raw_symbols {
+        let entry = counts.entry(sym.qualified_name.clone()).or_insert(0);
+        *entry += 1;
+        if *entry > 1 {
+            sym.qualified_name = format!("{}#{}", sym.qualified_name, *entry);
+            sym.id = format!("{}::{}@{}", sym.file, sym.qualified_name, sym.hash);
+        }
+    }
+
+    Ok(raw_symbols)
+}
+
+fn visit_node(
+    lang: SupportedLanguage,
+    node: Node<'_>,
+    src: &[u8],
+    rel_file: &str,
+    scope: &mut Vec<String>,
+    out: &mut Vec<SymbolInfo>,
+) {
+    let mut pushed_scope = false;
+
+    if let Some((kind, name, pushes_scope)) = classify_node(lang, node, src) {
+        let qualified_name = if scope.is_empty() {
+            name.clone()
+        } else {
+            format!("{}::{}", scope.join("::"), name)
+        };
+
+        let slice = &src[node.start_byte()..node.end_byte()];
+        let hash = short_sha256(slice);
+        let id = format!("{rel_file}::{qualified_name}@{hash}");
+        let signature = extract_signature(slice);
+
+        out.push(SymbolInfo {
+            id,
+            file: rel_file.to_string(),
+            qualified_name,
+            kind: kind.to_string(),
+            hash,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            start_line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+            signature,
+        });
+
+        if pushes_scope {
+            scope.push(name);
+            pushed_scope = true;
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        visit_node(lang, child, src, rel_file, scope, out);
+    }
+
+    if pushed_scope {
+        scope.pop();
+    }
+}
+
+fn classify_node(
+    lang: SupportedLanguage,
+    node: Node<'_>,
+    src: &[u8],
+) -> Option<(&'static str, String, bool)> {
+    let kind = node.kind();
+    match lang {
+        SupportedLanguage::Rust => match kind {
+            "function_item" => Some(("function", field_text(node, "name", src)?, false)),
+            "struct_item" => Some(("struct", field_text(node, "name", src)?, true)),
+            "enum_item" => Some(("enum", field_text(node, "name", src)?, true)),
+            "trait_item" => Some(("trait", field_text(node, "name", src)?, true)),
+            "mod_item" => Some(("mod", field_text(node, "name", src)?, true)),
+            "type_item" => Some(("type", field_text(node, "name", src)?, false)),
+            "const_item" => Some(("const", field_text(node, "name", src)?, false)),
+            "static_item" => Some(("static", field_text(node, "name", src)?, false)),
+            "impl_item" => {
+                let ty = field_text(node, "type", src)?;
+                let label = if let Some(tr) = field_text(node, "trait", src) {
+                    format!("impl<{tr}> {ty}")
+                } else {
+                    format!("impl {ty}")
+                };
+                Some(("impl", label, true))
+            }
+            _ => None,
+        },
+        SupportedLanguage::Python => match kind {
+            "function_definition" => Some(("function", field_text(node, "name", src)?, false)),
+            "class_definition" => Some(("class", field_text(node, "name", src)?, true)),
+            _ => None,
+        },
+        SupportedLanguage::JavaScript | SupportedLanguage::TypeScript | SupportedLanguage::Tsx => {
+            match kind {
+                "function_declaration" => Some(("function", field_text(node, "name", src)?, false)),
+                "method_definition" => Some(("method", field_text(node, "name", src)?, false)),
+                "class_declaration" => Some(("class", field_text(node, "name", src)?, true)),
+                "interface_declaration" => {
+                    Some(("interface", field_text(node, "name", src)?, true))
+                }
+                "type_alias_declaration" => Some(("type", field_text(node, "name", src)?, false)),
+                "enum_declaration" => Some(("enum", field_text(node, "name", src)?, true)),
+                "lexical_declaration" | "variable_declaration" => {
+                    extract_js_arrow_or_const(node, src)
+                }
+                _ => None,
+            }
+        }
+        SupportedLanguage::Go => match kind {
+            "function_declaration" => Some(("function", field_text(node, "name", src)?, false)),
+            "method_declaration" => {
+                let name = field_text(node, "name", src)?;
+                if let Some(recv) = extract_go_receiver(node, src) {
+                    Some(("method", format!("{recv}::{name}"), false))
+                } else {
+                    Some(("method", name, false))
+                }
+            }
+            "type_spec" => Some(("type", field_text(node, "name", src)?, false)),
+            _ => None,
+        },
+    }
+}
+
+fn extract_js_arrow_or_const(node: Node<'_>, src: &[u8]) -> Option<(&'static str, String, bool)> {
+    // Only capture top-level / exported const arrow functions or function expressions
+    let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
+    if parent_kind != "program" && parent_kind != "export_statement" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "variable_declarator" {
+            let value = child.child_by_field_name("value")?;
+            if matches!(value.kind(), "arrow_function" | "function_expression") {
+                let name = field_text(child, "name", src)?;
+                return Some(("function", name, false));
+            }
+        }
+    }
+    None
+}
+
+fn extract_go_receiver(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let recv = node.child_by_field_name("receiver")?;
+    let text = recv.utf8_text(src).ok()?;
+    let cleaned: String = text
+        .trim_matches(|c| c == '(' || c == ')')
+        .split_whitespace()
+        .last()?
+        .trim_start_matches('*')
+        .to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
+    let child = node.child_by_field_name(field)?;
+    let text = child.utf8_text(src).ok()?.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn extract_signature(slice: &[u8]) -> String {
+    let text = String::from_utf8_lossy(slice);
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.chars().count() > 120 {
+        let prefix: String = first_line.chars().take(117).collect();
+        format!("{prefix}...")
+    } else {
+        first_line.to_string()
+    }
+}
