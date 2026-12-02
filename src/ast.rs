@@ -339,3 +339,113 @@ fn extract_signature(slice: &[u8]) -> String {
         first_line.to_string()
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolRef {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub enclosing_symbol: Option<String>,
+    pub enclosing_id: Option<String>,
+    pub line_text: String,
+}
+
+/// Walks the tree-sitter AST and returns identifier occurrences matching `target_name`,
+/// skipping comments and string literals, annotated with the enclosing symbol ID.
+pub fn find_references_in_source(
+    lang: SupportedLanguage,
+    source: &str,
+    rel_file: &str,
+    target_name: &str,
+) -> Result<Vec<SymbolRef>> {
+    let tree = parse_source(lang, source, Path::new(rel_file))?;
+    let symbols = extract_symbols(lang, source, rel_file)?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    collect_refs(
+        tree.root_node(),
+        source.as_bytes(),
+        rel_file,
+        target_name,
+        &symbols,
+        &lines,
+        &mut out,
+    );
+    Ok(out)
+}
+
+fn is_non_code_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "string"
+            | "string_literal"
+            | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "template_string"
+            | "char_literal"
+    )
+}
+
+fn is_identifier_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+    )
+}
+
+fn collect_refs(
+    node: Node<'_>,
+    src: &[u8],
+    rel_file: &str,
+    target_name: &str,
+    symbols: &[SymbolInfo],
+    lines: &[&str],
+    out: &mut Vec<SymbolRef>,
+) {
+    let kind = node.kind();
+    if is_non_code_node(kind) {
+        return;
+    }
+
+    if is_identifier_node(kind) {
+        if let Ok(text) = node.utf8_text(src) {
+            if text == target_name {
+                let pos = node.start_position();
+                let byte = node.start_byte();
+                // Narrowest enclosing symbol containing this reference byte offset
+                let enclosing = symbols
+                    .iter()
+                    .filter(|s| s.start_byte <= byte && byte < s.end_byte)
+                    .min_by_key(|s| s.end_byte - s.start_byte);
+
+                let line_text = lines
+                    .get(pos.row)
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+
+                out.push(SymbolRef {
+                    file: rel_file.to_string(),
+                    line: pos.row + 1,
+                    column: pos.column + 1,
+                    enclosing_symbol: enclosing.map(|s| s.qualified_name.clone()),
+                    enclosing_id: enclosing.map(|s| s.id.clone()),
+                    line_text,
+                });
+            }
+        }
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_refs(child, src, rel_file, target_name, symbols, lines, out);
+    }
+}
