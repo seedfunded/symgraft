@@ -1,122 +1,151 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="symgraft architecture: multi-agent symbol-lease daemon and transactional tree-sitter AST engine">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 490" width="1040" height="490" role="img" aria-label="symgraft live AST symbol-lease and transactional editing overview">
   <defs>
+    <pattern id="dotgrid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.9" fill="#21262D"/>
+    </pattern>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#11161F"/>
+    </linearGradient>
     <style>
-      .bg { fill: #FFFFFF; }
-      .frame { fill: #FAFAFA; stroke: #E4E4E7; stroke-width: 1; }
-      .card { fill: #FFFFFF; stroke: #D4D4D8; stroke-width: 1; }
-      .card-accent { fill: #FFF7ED; stroke: #D9480F; stroke-width: 1.25; }
-      .card-ok { fill: #ECFDF5; stroke: #059669; stroke-width: 1.25; }
-      .title { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #09090B; letter-spacing: 0.04em; }
-      .label { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #18181B; }
-      .sub { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 11px; fill: #52525B; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #18181B; }
-      .mono-accent { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #C2410C; }
-      .mono-ok { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #047857; }
-      .tag { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #52525B; letter-spacing: 0.06em; }
-      .wire { fill: none; stroke: #71717A; stroke-width: 1.25; }
-      .wire-accent { fill: none; stroke: #D9480F; stroke-width: 1.5; }
-      .wire-ok { fill: none; stroke: #059669; stroke-width: 1.5; }
+      .sans-title { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 15px; font-weight: 700; fill: #F0F6FC; letter-spacing: -0.01em; }
+      .sans-head { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 13px; font-weight: 600; fill: #F0F6FC; }
+      .sans-sub { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; font-size: 11.5px; fill: #8B949E; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #C9D1D9; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #8B949E; }
+      .mono-kw { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #FF7B72; }
+      .mono-fn { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #D2A8FF; }
+      .mono-ty { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #79C0FF; }
+      .mono-str { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #A5D6FF; }
+      .pill-amber { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #FDBA74; }
+      .pill-green { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #6EE7B7; }
+      .pill-red { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #FCA5A5; }
+      .pill-blue { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #93C5FD; }
     </style>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717A"/>
-    </marker>
-    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D9480F"/>
-    </marker>
-    <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
-    </marker>
   </defs>
 
-  <!-- Outer Canvas -->
-  <rect class="bg" x="0" y="0" width="960" height="440" rx="8"/>
-  <rect x="0.5" y="0.5" width="959" height="439" rx="8" fill="none" stroke="#E4E4E7" stroke-width="1"/>
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1040" height="490" rx="12" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1040" height="490" rx="12" fill="url(#dotgrid)" opacity="0.65"/>
+  <rect x="0.75" y="0.75" width="1038.5" height="488.5" rx="12" fill="none" stroke="#30363D" stroke-width="1.5"/>
 
-  <!-- Header Strip -->
-  <text class="title" x="28" y="34">SYMGRAFT // TRANSACTIONAL AST EDIT ENGINE</text>
-  <text class="tag" x="706" y="34">LOCAL RUST BINARY · ZERO WORKTREES</text>
-  <line x1="28" y1="48" x2="932" y2="48" stroke="#E4E4E7" stroke-width="1"/>
+  <!-- Top Bar -->
+  <circle cx="28" cy="28" r="5" fill="#30363D"/>
+  <circle cx="46" cy="28" r="5" fill="#30363D"/>
+  <circle cx="64" cy="28" r="5" fill="#30363D"/>
+  <text class="sans-title" x="88" y="33">symgraft</text>
+  <text class="mono-sm" x="168" y="32">v0.2.0  ·  transactional AST engine &amp; symbol-lease daemon</text>
 
-  <!-- Column 1: Coding Agents -->
-  <text class="tag" x="28" y="74">01 / CODING AGENTS</text>
-  <rect class="frame" x="28" y="84" width="212" height="324" rx="6"/>
+  <!-- Right top status badge -->
+  <rect x="816" y="16" width="196" height="24" rx="12" fill="#0F291E" stroke="#10B981" stroke-width="1"/>
+  <circle cx="832" cy="28" r="3.5" fill="#10B981"/>
+  <text class="pill-green" x="844" y="32">ZERO WORKTREES · RUST</text>
 
-  <rect class="card" x="42" y="100" width="184" height="50" rx="4"/>
-  <text class="label" x="54" y="121">Claude Code</text>
-  <text class="mono-accent" x="54" y="139">lease: auth.rs::login</text>
+  <line x1="24" y1="52" x2="1016" y2="52" stroke="#21262D" stroke-width="1"/>
 
-  <rect class="card" x="42" y="162" width="184" height="50" rx="4"/>
-  <text class="label" x="54" y="183">DeepSeek / Kimi / Qwen</text>
-  <text class="mono-ok" x="54" y="201">lease: auth.rs::logout</text>
+  <!-- LEFT PANEL: Live Shared Source File with Concurrent AST Symbol Leases -->
+  <rect x="24" y="68" width="520" height="356" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <rect x="24" y="68" width="520" height="34" rx="8" fill="#1C2128"/>
+  <rect x="24" y="94" width="520" height="8" fill="#1C2128"/>
+  <line x1="24" y1="102" x2="544" y2="102" stroke="#30363D" stroke-width="1"/>
+  <text class="mono" x="40" y="90">src/auth.rs</text>
+  <text class="mono-sm" x="348" y="90">single working tree · 2 active leases</text>
 
-  <rect class="card" x="42" y="224" width="184" height="50" rx="4"/>
-  <text class="label" x="54" y="245">Codex CLI · Antigravity</text>
-  <text class="sub" x="54" y="263">OpenCode · GLM · Any CLI</text>
+  <!-- Struct line -->
+  <text class="mono-sm" x="38" y="126">01</text>
+  <text class="mono-kw" x="66" y="126">pub struct</text>
+  <text class="mono-ty" x="142" y="126">AuthService</text>
+  <text class="mono" x="220" y="126">;</text>
 
-  <rect class="card" x="42" y="294" width="184" height="98" rx="4"/>
-  <text class="tag" x="54" y="314">UNIVERSAL INTERFACES</text>
-  <text class="mono" x="54" y="336">• MCP stdio (8 tools)</text>
-  <text class="mono" x="54" y="356">• CLI (--json / --dry-run)</text>
-  <text class="mono" x="54" y="376">• Unix sock / Win loopback</text>
+  <text class="mono-sm" x="38" y="148">02</text>
+  <text class="mono-kw" x="66" y="148">impl</text>
+  <text class="mono-ty" x="100" y="148">AuthService</text>
+  <text class="mono" x="182" y="148">{</text>
 
-  <!-- Column 2: symgraft Core Engine -->
-  <text class="tag" x="292" y="74">02 / SYMGRAFT DAEMON &amp; AST GATE</text>
-  <rect class="frame" x="292" y="84" width="340" height="324" rx="6"/>
+  <!-- Symbol Span 1: login (Claude Code, Amber) -->
+  <rect x="34" y="160" width="500" height="114" rx="6" fill="#1F1711" stroke="#EA580C" stroke-width="1"/>
+  <rect x="34" y="160" width="4" height="114" rx="2" fill="#F97316"/>
 
-  <rect class="card-accent" x="308" y="100" width="308" height="68" rx="4"/>
-  <text class="label" x="322" y="121">Symbol-Lease Coordinator</text>
-  <text class="sub" x="322" y="139">Sub-ms hierarchical locks · 64-worker cap</text>
-  <text class="mono-accent" x="322" y="157">login ∥ logout OK   |   AuthService ⊗ login BLOCKED</text>
+  <!-- Pill header inside Span 1 -->
+  <rect x="48" y="170" width="102" height="20" rx="4" fill="#3B1D0A" stroke="#F97316" stroke-width="0.75"/>
+  <text class="pill-amber" x="58" y="184">claude-code</text>
+  <text class="mono-sm" x="160" y="184">lease-000001  ·  @a3f9c2d1</text>
+  <rect x="434" y="170" width="88" height="20" rx="4" fill="#0F291E" stroke="#10B981" stroke-width="0.75"/>
+  <text class="pill-green" x="445" y="184">AST VALID</text>
 
-  <rect class="card" x="308" y="182" width="308" height="72" rx="4"/>
-  <text class="label" x="322" y="203">Tree-sitter In-Memory Syntax Gate</text>
-  <text class="sub" x="322" y="221">Verifies optimistic @hash + parses full AST</text>
-  <text class="mono" x="322" y="239">Rust · Python · TS/TSX · JS · Go</text>
+  <text class="mono-sm" x="48" y="212">03</text>
+  <text class="mono-kw" x="74" y="212">pub fn</text>
+  <text class="mono-fn" x="122" y="212">login</text>
+  <text class="mono" x="158" y="212">(user: &amp;str) -&gt; bool {</text>
+  <text class="mono-sm" x="48" y="234">04</text>
+  <text class="mono" x="92" y="234">user.len() &gt;= 3 &amp;&amp; !user.contains(' ')</text>
+  <text class="mono-sm" x="48" y="256">05</text>
+  <text class="mono" x="74" y="256">}</text>
 
-  <rect class="card" x="308" y="268" width="308" height="58" rx="4"/>
-  <text class="label" x="322" y="289">Atomic Writer &amp; Symlink Guard</text>
-  <text class="sub" x="322" y="307">Canonical workspace containment + temp rename</text>
+  <!-- Symbol Span 2: logout (DeepSeek V4, Emerald) -->
+  <rect x="34" y="286" width="500" height="114" rx="6" fill="#0D1F19" stroke="#10B981" stroke-width="1"/>
+  <rect x="34" y="286" width="4" height="114" rx="2" fill="#10B981"/>
 
-  <rect class="card" x="308" y="338" width="308" height="54" rx="4"/>
-  <text class="label" x="322" y="359">Content-Addressed Journal (.symgraft/)</text>
-  <text class="sub" x="322" y="377">O(1) tx ledger · surgical single-symbol rollback</text>
+  <!-- Pill header inside Span 2 -->
+  <rect x="48" y="296" width="102" height="20" rx="4" fill="#0A2E22" stroke="#10B981" stroke-width="0.75"/>
+  <text class="pill-green" x="58" y="310">deepseek-v4</text>
+  <text class="mono-sm" x="160" y="310">lease-000002  ·  @7e14b90c</text>
+  <rect x="434" y="296" width="88" height="20" rx="4" fill="#0F291E" stroke="#10B981" stroke-width="0.75"/>
+  <text class="pill-green" x="445" y="310">AST VALID</text>
 
-  <!-- Column 3: Shared Repository File -->
-  <text class="tag" x="684" y="74">03 / SHARED WORKING TREE</text>
-  <rect class="frame" x="684" y="84" width="248" height="324" rx="6"/>
+  <text class="mono-sm" x="48" y="338">06</text>
+  <text class="mono-kw" x="74" y="338">pub fn</text>
+  <text class="mono-fn" x="122" y="338">logout</text>
+  <text class="mono" x="166" y="338">(user: &amp;str) -&gt; bool {</text>
+  <text class="mono-sm" x="48" y="360">07</text>
+  <text class="mono" x="92" y="360">!user.trim().is_empty()</text>
+  <text class="mono-sm" x="48" y="382">08</text>
+  <text class="mono" x="74" y="382">}</text>
 
-  <text class="mono" x="700" y="108">src/auth.rs (single copy)</text>
+  <text class="mono-sm" x="38" y="416">09</text>
+  <text class="mono" x="66" y="416">}</text>
 
-  <rect class="card-accent" x="700" y="120" width="216" height="84" rx="4"/>
-  <text class="mono-accent" x="712" y="140">fn login(...) @a3f9c2d1</text>
-  <text class="sub" x="712" y="159">Leased by: claude-code</text>
-  <text class="mono" x="712" y="178">status: syntax verified</text>
-  <text class="mono" x="712" y="194">tx-000014 committed</text>
+  <!-- RIGHT PANEL: 3 Tactile Runtime Guarantees -->
+  <!-- Card 1: Symbol-Lease Daemon -->
+  <rect x="564" y="68" width="452" height="122" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text class="sans-head" x="582" y="94">1. Hierarchical Symbol-Lease Daemon</text>
+  <text class="sans-sub" x="582" y="113">0600 Unix socket (macOS/Linux) · token loopback (Windows)</text>
 
-  <rect class="card-ok" x="700" y="218" width="216" height="84" rx="4"/>
-  <text class="mono-ok" x="712" y="238">fn logout(...) @7e14b90c</text>
-  <text class="sub" x="712" y="257">Leased by: deepseek-v4</text>
-  <text class="mono" x="712" y="276">status: syntax verified</text>
-  <text class="mono" x="712" y="292">tx-000015 committed</text>
+  <!-- Row A: Sibling parallel OK -->
+  <rect x="582" y="126" width="416" height="24" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="mono-sm" x="594" y="142">login  ||  logout  (same file)</text>
+  <rect x="892" y="129" width="98" height="18" rx="3" fill="#0F291E"/>
+  <text class="pill-green" x="904" y="142">CONCURRENT</text>
 
-  <rect class="card" x="700" y="316" width="216" height="76" rx="4"/>
-  <text class="label" x="712" y="338">Surgical Rollback</text>
-  <text class="mono" x="712" y="358">symgraft rollback</text>
-  <text class="mono" x="712" y="374">src/auth.rs::login</text>
-  <text class="sub" x="712" y="387">↑ reverts login; keeps logout</text>
+  <!-- Row B: Parent/Child conflict BLOCKED -->
+  <rect x="582" y="156" width="416" height="24" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="mono-sm" x="594" y="172">AuthService  vs  AuthService::login</text>
+  <rect x="912" y="159" width="78" height="18" rx="3" fill="#3B1219"/>
+  <text class="pill-red" x="926" y="172">BLOCKED</text>
 
-  <!-- Wires Left -> Center -->
-  <path class="wire-accent" d="M 226 125 L 306 125" marker-end="url(#arrow-accent)"/>
-  <path class="wire-ok" d="M 226 187 L 266 187 L 266 142 L 306 142" marker-end="url(#arrow-ok)"/>
-  <path class="wire" d="M 226 249 L 274 249 L 274 218 L 306 218" marker-end="url(#arrow)"/>
+  <!-- Card 2: In-Memory Syntax & Security Gate -->
+  <rect x="564" y="202" width="452" height="106" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text class="sans-head" x="582" y="228">2. Tree-sitter Syntax &amp; Symlink Gate</text>
+  <text class="sans-sub" x="582" y="247">Verifies @hash + parses full AST in memory before disk write.</text>
 
-  <!-- Internal vertical flow in Center -->
-  <line class="wire" x1="462" y1="168" x2="462" y2="180" marker-end="url(#arrow)"/>
-  <line class="wire" x1="462" y1="254" x2="462" y2="266" marker-end="url(#arrow)"/>
-  <line class="wire" x1="462" y1="326" x2="462" y2="336" marker-end="url(#arrow)"/>
+  <rect x="582" y="262" width="128" height="26" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="pill-blue" x="596" y="279">5 LANGUAGES</text>
+  <rect x="720" y="262" width="136" height="26" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="pill-amber" x="734" y="279">SYMLINK GUARD</text>
+  <rect x="866" y="262" width="132" height="26" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="pill-green" x="880" y="279">ATOMIC RENAME</text>
 
-  <!-- Wires Center -> Right -->
-  <path class="wire-accent" d="M 616 208 L 656 208 L 656 162 L 698 162" marker-end="url(#arrow-accent)"/>
-  <path class="wire-ok" d="M 616 296 L 656 296 L 656 260 L 698 260" marker-end="url(#arrow-ok)"/>
-  <path class="wire" d="M 616 365 L 698 365" marker-end="url(#arrow)"/>
+  <!-- Card 3: Surgical Rollback Journal -->
+  <rect x="564" y="320" width="452" height="104" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text class="sans-head" x="582" y="346">3. O(1) Journal &amp; Surgical Symbol Rollback</text>
+  <text class="sans-sub" x="582" y="365">Revert one function without touching sibling edits in the file.</text>
+  <rect x="582" y="378" width="416" height="32" rx="4" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+  <text class="mono-sm" x="594" y="398">$ symgraft rollback src/auth.rs::login</text>
+  <text class="pill-green" x="882" y="398">logout kept</text>
+
+  <!-- Bottom Universal Agent Strip -->
+  <line x1="24" y1="442" x2="1016" y2="442" stroke="#21262D" stroke-width="1"/>
+  <text class="mono-sm" x="28" y="468">WORKS WITH:</text>
+  <text class="mono" x="120" y="468">Claude Code  ·  Codex CLI  ·  Antigravity  ·  OpenCode  ·  DeepSeek  ·  Kimi  ·  Qwen  ·  GLM</text>
+  <text class="mono-sm" x="876" y="468">MCP stdio + CLI</text>
 </svg>
