@@ -16,7 +16,7 @@
     "cli"
   ],
   "bin": {
-    "symgraft": "./bin/symgraft.js"
+    "symgraft": "bin/symgraft.js"
   },
   "files": [
     "bin/",
