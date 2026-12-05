@@ -6,10 +6,12 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use symgraft::engine::{BatchEditSpec, GateEngine};
+use symgraft::config::CONFIG_FILENAME;
+use symgraft::engine::BatchEditSpec;
 use symgraft::integrate::{render_config, write_default_files, AgentPlatform};
-use symgraft::lease::{run_daemon_foreground, DaemonRequest, DaemonResponse, LeaseClient};
+use symgraft::lease::{run_daemon_foreground, DaemonRequest, DaemonResponse};
 use symgraft::mcp::McpServer;
+use symgraft::service::{paginate, GateService};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +38,15 @@ enum Commands {
     Index {
         /// Optional relative file or directory to scan
         path: Option<String>,
+        /// Optional case-insensitive substring filter on symbol name or path
+        #[arg(long)]
+        query: Option<String>,
+        /// Maximum number of symbols to display
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Offset for paginated output
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Zero-LSP AST-aware reference finder across the workspace (skips comments and strings)
     Refs {
@@ -43,6 +54,12 @@ enum Commands {
         symbol: String,
         /// Optional relative file or directory filter
         path: Option<String>,
+        /// Maximum number of references to display
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Offset for paginated output
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Read a single symbol's exact source code and current hash
     Read {
@@ -143,6 +160,12 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Compact .symgraft/ journal and garbage-collect unreferenced blobs
+    Compact {
+        /// Number of most-recent transactions to retain
+        #[arg(long, default_value_t = 100)]
+        keep: usize,
+    },
     /// Manage the local multi-agent symbol-lease daemon (start, status, stop)
     Daemon {
         #[command(subcommand)]
@@ -167,7 +190,7 @@ enum Commands {
         #[arg(long)]
         write: bool,
     },
-    /// Inspect workspace health, daemon status, journal integrity, and agent configs
+    /// Inspect workspace health, policy, daemon status, journal integrity, and agent configs
     Doctor,
 }
 
@@ -188,8 +211,8 @@ enum LeaseCmd {
         symbol: String,
         #[arg(long)]
         agent: String,
-        #[arg(long, default_value_t = 60)]
-        ttl: u64,
+        #[arg(long)]
+        ttl: Option<u64>,
     },
     Release {
         lease_id: String,
@@ -211,47 +234,84 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    // CLI is invoked directly by the local developer (no MCP allowlist restriction)
+    let service = GateService::new(&cli.workspace, false);
+
     match cli.command {
-        Commands::Index { path } => {
-            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-            let symbols = engine
+        Commands::Index {
+            path,
+            query,
+            limit,
+            offset,
+        } => {
+            let engine = service.engine().map_err(|e| e.to_string())?;
+            let mut symbols = engine
                 .index_workspace(path.as_deref())
                 .map_err(|e| e.to_string())?;
+            if let Some(q) = query.map(|s| s.to_ascii_lowercase()) {
+                symbols.retain(|s| {
+                    s.qualified_name.to_ascii_lowercase().contains(&q)
+                        || s.file.to_ascii_lowercase().contains(&q)
+                });
+            }
+            let page = paginate(symbols, limit, offset);
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&symbols).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?
                 );
             } else {
-                for sym in symbols {
+                for sym in &page.items {
                     println!(
                         "{:<48} {:<10} L{}-{}  {}",
                         sym.id, sym.kind, sym.start_line, sym.end_line, sym.signature
                     );
                 }
+                if page.has_more {
+                    println!(
+                        "... showing {} of {} symbols (use --offset {} to continue)",
+                        page.returned_count,
+                        page.total_count,
+                        page.next_offset.unwrap_or(0)
+                    );
+                }
             }
         }
-        Commands::Refs { symbol, path } => {
-            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+        Commands::Refs {
+            symbol,
+            path,
+            limit,
+            offset,
+        } => {
+            let engine = service.engine().map_err(|e| e.to_string())?;
             let refs = engine
                 .find_references(&symbol, path.as_deref())
                 .map_err(|e| e.to_string())?;
+            let page = paginate(refs, limit, offset);
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&refs).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?
                 );
-            } else if refs.is_empty() {
+            } else if page.items.is_empty() {
                 println!("no AST references found for '{symbol}'");
             } else {
-                for r in refs {
+                for r in &page.items {
                     let owner = r.enclosing_id.as_deref().unwrap_or("<top-level>");
                     println!("{}:{}:{}  [{}]  {}", r.file, r.line, r.column, owner, r.line_text);
+                }
+                if page.has_more {
+                    println!(
+                        "... showing {} of {} references (use --offset {} to continue)",
+                        page.returned_count,
+                        page.total_count,
+                        page.next_offset.unwrap_or(0)
+                    );
                 }
             }
         }
         Commands::Read { target } => {
-            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+            let engine = service.engine().map_err(|e| e.to_string())?;
             let res = engine.read_symbol(&target).map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
@@ -278,7 +338,7 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let replacement = read_payload(code, file, stdin)?;
             if dry_run {
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                let engine = service.engine().map_err(|e| e.to_string())?;
                 let preview = engine
                     .preview_edit(&target, &replacement, allow_syntax_error)
                     .map_err(|e| e.to_string())?;
@@ -286,34 +346,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            let client = LeaseClient::for_workspace(&cli.workspace);
-            let receipt = if client.is_running() {
-                match client
-                    .send(&DaemonRequest::ApplyEdit {
-                        target,
-                        replacement,
-                        agent_id: agent,
-                        allow_syntax_error,
-                        verify_cmd: verify,
-                    })
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Receipt { receipt } => receipt,
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
-                }
-            } else {
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                if let Some(cmd) = verify {
-                    engine
-                        .edit_symbol_verified(&target, &replacement, &agent, allow_syntax_error, &cmd)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    engine
-                        .edit_symbol(&target, &replacement, &agent, allow_syntax_error)
-                        .map_err(|e| e.to_string())?
-                }
-            };
+            let receipt = service
+                .edit(&target, &replacement, &agent, allow_syntax_error, verify)
+                .map_err(|e| e.to_string())?;
             print_receipt(&receipt, cli.json)?;
         }
         Commands::Batch {
@@ -326,33 +361,9 @@ fn run(cli: Cli) -> Result<(), String> {
             let raw = read_payload(None, file, stdin)?;
             let edits: Vec<BatchEditSpec> =
                 serde_json::from_str(&raw).map_err(|e| format!("invalid batch JSON: {e}"))?;
-            let client = LeaseClient::for_workspace(&cli.workspace);
-            let receipt = if client.is_running() {
-                match client
-                    .send(&DaemonRequest::ApplyBatch {
-                        edits,
-                        agent_id: agent,
-                        allow_syntax_error,
-                        verify_cmd: verify,
-                    })
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::BatchReceipt { receipt } => receipt,
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
-                }
-            } else {
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                if let Some(cmd) = verify {
-                    engine
-                        .edit_batch_verified(&edits, &agent, allow_syntax_error, &cmd)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    engine
-                        .edit_batch(&edits, &agent, allow_syntax_error)
-                        .map_err(|e| e.to_string())?
-                }
-            };
+            let receipt = service
+                .batch(edits, &agent, allow_syntax_error, verify)
+                .map_err(|e| e.to_string())?;
 
             if cli.json {
                 println!(
@@ -368,7 +379,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     receipt.agent_id
                 );
                 for r in &receipt.receipts {
-                    println!("  {}  {}  ({} -> {})", r.tx_id, r.new_id, r.before_hash, r.after_hash);
+                    println!(
+                        "  {}  {}  ({} -> {})",
+                        r.tx_id, r.new_id, r.before_hash, r.after_hash
+                    );
                 }
             }
         }
@@ -377,26 +391,9 @@ fn run(cli: Cli) -> Result<(), String> {
             agent,
             allow_syntax_error,
         } => {
-            let client = LeaseClient::for_workspace(&cli.workspace);
-            let receipt = if client.is_running() {
-                match client
-                    .send(&DaemonRequest::DeleteSymbol {
-                        target,
-                        agent_id: agent,
-                        allow_syntax_error,
-                    })
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Receipt { receipt } => receipt,
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
-                }
-            } else {
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                engine
-                    .delete_symbol(&target, &agent, allow_syntax_error)
-                    .map_err(|e| e.to_string())?
-            };
+            let receipt = service
+                .delete(&target, &agent, allow_syntax_error)
+                .map_err(|e| e.to_string())?;
             print_receipt(&receipt, cli.json)?;
         }
         Commands::Insert {
@@ -408,27 +405,9 @@ fn run(cli: Cli) -> Result<(), String> {
             allow_syntax_error,
         } => {
             let snippet = read_payload(code, file, stdin)?;
-            let client = LeaseClient::for_workspace(&cli.workspace);
-            let receipt = if client.is_running() {
-                match client
-                    .send(&DaemonRequest::InsertAfter {
-                        target,
-                        snippet,
-                        agent_id: agent,
-                        allow_syntax_error,
-                    })
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Receipt { receipt } => receipt,
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
-                }
-            } else {
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                engine
-                    .insert_after(&target, &snippet, &agent, allow_syntax_error)
-                    .map_err(|e| e.to_string())?
-            };
+            let receipt = service
+                .insert_after(&target, &snippet, &agent, allow_syntax_error)
+                .map_err(|e| e.to_string())?;
             print_receipt(&receipt, cli.json)?;
         }
         Commands::Rollback {
@@ -440,25 +419,9 @@ fn run(cli: Cli) -> Result<(), String> {
             dry_run,
         } => {
             if let Some(batch_id) = batch {
-                let client = LeaseClient::for_workspace(&cli.workspace);
-                let receipts = if client.is_running() {
-                    match client
-                        .send(&DaemonRequest::RollbackBatch {
-                            batch_id,
-                            agent_id: agent,
-                        })
-                        .map_err(|e| e.to_string())?
-                    {
-                        DaemonResponse::Receipts { receipts } => receipts,
-                        DaemonResponse::Error { message } => return Err(message),
-                        other => return Err(format!("unexpected daemon response: {other:?}")),
-                    }
-                } else {
-                    let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                    engine
-                        .rollback_batch(&batch_id, &agent)
-                        .map_err(|e| e.to_string())?
-                };
+                let receipts = service
+                    .rollback_batch(&batch_id, &agent)
+                    .map_err(|e| e.to_string())?;
                 if cli.json {
                     println!(
                         "{}",
@@ -475,7 +438,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if dry_run {
                 let target = target
                     .ok_or_else(|| "--dry-run rollback currently requires <TARGET>".to_string())?;
-                let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+                let engine = service.engine().map_err(|e| e.to_string())?;
                 let preview = engine
                     .preview_rollback(&target)
                     .map_err(|e| e.to_string())?;
@@ -483,53 +446,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            let client = LeaseClient::for_workspace(&cli.workspace);
             let receipt = if let Some(tx_id) = tx {
-                if client.is_running() {
-                    match client
-                        .send(&DaemonRequest::RollbackTx {
-                            tx_id,
-                            agent_id: agent,
-                            force_file,
-                        })
-                        .map_err(|e| e.to_string())?
-                    {
-                        DaemonResponse::Receipt { receipt } => receipt,
-                        DaemonResponse::Error { message } => return Err(message),
-                        other => return Err(format!("unexpected daemon response: {other:?}")),
-                    }
-                } else {
-                    let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                    engine
-                        .rollback_tx(&tx_id, &agent, force_file)
-                        .map_err(|e| e.to_string())?
-                }
+                service
+                    .rollback_tx(&tx_id, &agent, force_file)
+                    .map_err(|e| e.to_string())?
             } else if let Some(target) = target {
-                if client.is_running() {
-                    match client
-                        .send(&DaemonRequest::RollbackSymbol {
-                            target,
-                            agent_id: agent,
-                        })
-                        .map_err(|e| e.to_string())?
-                    {
-                        DaemonResponse::Receipt { receipt } => receipt,
-                        DaemonResponse::Error { message } => return Err(message),
-                        other => return Err(format!("unexpected daemon response: {other:?}")),
-                    }
-                } else {
-                    let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
-                    engine
-                        .rollback_symbol(&target, &agent)
-                        .map_err(|e| e.to_string())?
-                }
+                service
+                    .rollback_symbol(&target, &agent)
+                    .map_err(|e| e.to_string())?
             } else {
                 return Err("provide <TARGET>, --tx <TX_ID>, or --batch <BATCH_ID>".to_string());
             };
             print_receipt(&receipt, cli.json)?;
         }
         Commands::History { limit } => {
-            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+            let engine = service.engine().map_err(|e| e.to_string())?;
             let records = engine.journal().recent(limit).map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
@@ -557,98 +488,119 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+        Commands::Compact { keep } => {
+            let receipt = service.compact(keep).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "compacted journal: kept {} tx, pruned {} tx and {} unreferenced blob(s) ({} bytes reclaimed)",
+                    receipt.kept_transactions,
+                    receipt.pruned_transactions,
+                    receipt.pruned_blobs,
+                    receipt.reclaimed_bytes
+                );
+            }
+        }
         Commands::Daemon { action } => match action.unwrap_or(DaemonCmd::Start) {
             DaemonCmd::Start => {
                 run_daemon_foreground(&cli.workspace).map_err(|e| e.to_string())?;
             }
-            DaemonCmd::Status => {
-                let client = LeaseClient::for_workspace(&cli.workspace);
-                match client.send(&DaemonRequest::Ping) {
-                    Ok(DaemonResponse::Pong {
-                        pid,
-                        uptime_ms,
-                        active_leases,
-                    }) => {
-                        if cli.json {
-                            println!(
-                                "{}",
-                                json!({
-                                    "running": true,
-                                    "pid": pid,
-                                    "uptime_ms": uptime_ms,
-                                    "active_leases": active_leases
-                                })
-                            );
-                        } else {
-                            println!(
-                                "running (pid {pid}, uptime {uptime_ms}ms, active leases: {active_leases})"
-                            );
-                        }
-                    }
-                    _ => {
-                        if cli.json {
-                            println!("{}", json!({ "running": false }));
-                        } else {
-                            println!("stopped (run `symgraft daemon start` to launch)");
-                        }
+            DaemonCmd::Status => match service.client().send(&DaemonRequest::Ping) {
+                Ok(DaemonResponse::Pong {
+                    pid,
+                    uptime_ms,
+                    active_leases,
+                }) => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            json!({
+                                "running": true,
+                                "pid": pid,
+                                "uptime_ms": uptime_ms,
+                                "active_leases": active_leases
+                            })
+                        );
+                    } else {
+                        println!(
+                            "running (pid {pid}, uptime {uptime_ms}ms, active leases: {active_leases})"
+                        );
                     }
                 }
-            }
-            DaemonCmd::Stop => {
-                let client = LeaseClient::for_workspace(&cli.workspace);
-                match client
-                    .send(&DaemonRequest::Shutdown)
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::ShuttingDown => {
-                        if cli.json {
-                            println!("{}", json!({ "stopped": true }));
-                        } else {
-                            println!("daemon stopped");
-                        }
+                _ => {
+                    if cli.json {
+                        println!("{}", json!({ "running": false }));
+                    } else {
+                        println!("stopped (run `symgraft daemon start` to launch)");
                     }
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
                 }
-            }
+            },
+            DaemonCmd::Stop => match service
+                .client()
+                .send(&DaemonRequest::Shutdown)
+                .map_err(|e| e.to_string())?
+            {
+                DaemonResponse::ShuttingDown => {
+                    if cli.json {
+                        println!("{}", json!({ "stopped": true }));
+                    } else {
+                        println!("daemon stopped");
+                    }
+                }
+                DaemonResponse::Error { message } => return Err(message),
+                other => return Err(format!("unexpected daemon response: {other:?}")),
+            },
         },
         Commands::Lease { action } => {
-            let client = LeaseClient::for_workspace(&cli.workspace);
+            let client = service.client();
             match action {
                 LeaseCmd::Acquire {
                     file,
                     symbol,
                     agent,
                     ttl,
-                } => match client
-                    .send(&DaemonRequest::Acquire {
-                        file,
-                        symbol,
-                        agent_id: agent,
-                        ttl_secs: ttl,
-                    })
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Lease { lease } => {
-                        if cli.json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&lease).map_err(|e| e.to_string())?
-                            );
-                        } else {
-                            println!(
-                                "acquired {} on {}::{} for {} (expires {})",
-                                lease.lease_id,
-                                lease.file,
-                                lease.symbol,
-                                lease.agent_id,
-                                lease.expires_at_ms
-                            );
+                } => {
+                    let ttl_secs = ttl.unwrap_or_else(|| {
+                        service
+                            .engine()
+                            .map(|e| e.config().default_lease_ttl_secs)
+                            .unwrap_or(60)
+                    });
+                    match client
+                        .send(&DaemonRequest::Acquire {
+                            file,
+                            symbol,
+                            agent_id: agent,
+                            ttl_secs,
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Lease { lease } => {
+                            if cli.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&lease)
+                                        .map_err(|e| e.to_string())?
+                                );
+                            } else {
+                                println!(
+                                    "acquired {} on {}::{} for {} (expires {})",
+                                    lease.lease_id,
+                                    lease.file,
+                                    lease.symbol,
+                                    lease.agent_id,
+                                    lease.expires_at_ms
+                                );
+                            }
                         }
+                        DaemonResponse::Error { message } => return Err(message),
+                        other => return Err(format!("unexpected daemon response: {other:?}")),
                     }
-                    DaemonResponse::Error { message } => return Err(message),
-                    other => return Err(format!("unexpected daemon response: {other:?}")),
-                },
+                }
                 LeaseCmd::Release { lease_id, agent } => match client
                     .send(&DaemonRequest::Release {
                         lease_id,
@@ -714,13 +666,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::Doctor => {
-            let engine = GateEngine::open(&cli.workspace).map_err(|e| e.to_string())?;
+            let engine = service.engine().map_err(|e| e.to_string())?;
             let journal = engine
                 .journal()
                 .verify_integrity()
                 .map_err(|e| e.to_string())?;
-            let client = LeaseClient::for_workspace(engine.root());
-            let daemon = match client.send(&DaemonRequest::Ping) {
+            let daemon = match service.client().send(&DaemonRequest::Ping) {
                 Ok(DaemonResponse::Pong {
                     pid,
                     uptime_ms,
@@ -734,7 +685,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 _ => json!({ "running": false }),
             };
 
+            let policy_present = engine.root().join(CONFIG_FILENAME).exists();
             let detected_configs: Vec<&str> = [
+                ".symgraft.toml",
                 ".mcp.json",
                 "AGENTS.md",
                 "CLAUDE.md",
@@ -752,6 +705,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "os": std::env::consts::OS,
                         "workspace": engine.root(),
+                        "policy_file": policy_present,
+                        "config": engine.config(),
                         "daemon": daemon,
                         "journal": journal,
                         "detected_configs": detected_configs,
@@ -761,6 +716,16 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 println!("symgraft v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
                 println!("workspace : {}", engine.root().display());
+                println!(
+                    "policy    : {} (verify timeout: {}s, allow_verify: {} rule(s))",
+                    if policy_present {
+                        CONFIG_FILENAME
+                    } else {
+                        "default (no .symgraft.toml)"
+                    },
+                    engine.config().verify_timeout_secs,
+                    engine.config().allow_verify.len()
+                );
                 if daemon["running"] == true {
                     println!(
                         "daemon    : running (pid {}, uptime {}ms, active leases: {})",
