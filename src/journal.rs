@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,62 @@ pub struct JournalHealth {
     pub ok: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactReceipt {
+    pub kept_transactions: usize,
+    pub pruned_transactions: usize,
+    pub pruned_blobs: usize,
+    pub reclaimed_bytes: u64,
+}
+
+/// Cross-OS advisory lockfile guard using atomic `create_new(true)` with stale-lock recovery.
+struct JournalLock {
+    path: PathBuf,
+}
+
+impl JournalLock {
+    fn acquire(state_dir: &Path) -> Result<Self> {
+        let path = state_dir.join(".journal.lock");
+        let deadline = now_ms() + 5_000;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{} {}", std::process::id(), now_ms());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Recover from a crashed process leaving a stale lock older than 15 seconds
+                    if let Ok(meta) = fs::metadata(&path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified
+                                .elapsed()
+                                .map(|d| d > Duration::from_secs(15))
+                                .unwrap_or(false)
+                            {
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
+                        }
+                    }
+                    if now_ms() >= deadline {
+                        return Err(GateError::Daemon(
+                            "timed out waiting for .symgraft/.journal.lock".to_string(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Journal {
     state_dir: PathBuf,
@@ -81,9 +139,11 @@ impl Journal {
         let path = self.blobs_dir.join(&hash);
         if !path.exists() {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = self
-                .blobs_dir
-                .join(format!(".tmp-{hash}-{}-{}-{seq}", std::process::id(), now_ms()));
+            let tmp = self.blobs_dir.join(format!(
+                ".tmp-{hash}-{}-{}-{seq}",
+                std::process::id(),
+                now_ms()
+            ));
             fs::write(&tmp, bytes)?;
             fs::rename(&tmp, &path)?;
         }
@@ -96,8 +156,8 @@ impl Journal {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// O(1) monotonic transaction sequence counter stored in `.symgraft/seq`.
-    fn next_tx_number(&self) -> Result<u64> {
+    /// O(1) monotonic sequence counter (caller must hold `JournalLock`).
+    fn next_tx_number_locked(&self) -> Result<u64> {
         let current = if self.seq_path.exists() {
             fs::read_to_string(&self.seq_path)?
                 .trim()
@@ -117,8 +177,9 @@ impl Journal {
     }
 
     pub fn append(&self, mut record: TxRecord) -> Result<TxRecord> {
+        let _lock = JournalLock::acquire(&self.state_dir)?;
         if record.tx_id.is_empty() {
-            let num = self.next_tx_number()?;
+            let num = self.next_tx_number_locked()?;
             record.tx_id = format!("tx-{num:06}");
         }
         if record.timestamp_ms == 0 {
@@ -185,7 +246,8 @@ impl Journal {
     }
 
     pub fn next_batch_id(&self) -> Result<String> {
-        let n = self.next_tx_number()?;
+        let _lock = JournalLock::acquire(&self.state_dir)?;
+        let n = self.next_tx_number_locked()?;
         Ok(format!("batch-{n:06}"))
     }
 
@@ -201,6 +263,62 @@ impl Journal {
             )));
         }
         Ok(records)
+    }
+
+    /// Retains the most recent `keep_last` transactions and garbage-collects any
+    /// unreferenced content-addressed blobs under `.symgraft/blobs/`.
+    pub fn compact(&self, keep_last: usize) -> Result<CompactReceipt> {
+        let _lock = JournalLock::acquire(&self.state_dir)?;
+        let all = self.list_all()?;
+        let total = all.len();
+        let kept: Vec<TxRecord> = if total > keep_last {
+            all[total - keep_last..].to_vec()
+        } else {
+            all
+        };
+        let pruned_transactions = total.saturating_sub(kept.len());
+
+        let mut referenced = HashSet::new();
+        let mut ledger_buf = String::new();
+        for rec in &kept {
+            referenced.insert(rec.before_symbol_blob.clone());
+            referenced.insert(rec.after_symbol_blob.clone());
+            referenced.insert(rec.before_file_blob.clone());
+            referenced.insert(rec.after_file_blob.clone());
+            ledger_buf.push_str(&serde_json::to_string(rec)?);
+            ledger_buf.push('\n');
+        }
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_ledger = self
+            .state_dir
+            .join(format!(".tmp-ledger-{}-{seq}", std::process::id()));
+        fs::write(&tmp_ledger, ledger_buf.as_bytes())?;
+        fs::rename(&tmp_ledger, &self.ledger_path)?;
+
+        let mut pruned_blobs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.blobs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".tmp-") || referenced.contains(&name) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    reclaimed_bytes += meta.len();
+                }
+                if fs::remove_file(entry.path()).is_ok() {
+                    pruned_blobs += 1;
+                }
+            }
+        }
+
+        Ok(CompactReceipt {
+            kept_transactions: kept.len(),
+            pruned_transactions,
+            pruned_blobs,
+            reclaimed_bytes,
+        })
     }
 
     pub fn verify_integrity(&self) -> Result<JournalHealth> {
