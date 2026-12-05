@@ -7,3 +7,4 @@ pub mod journal;
 pub mod lang;
 pub mod lease;
 pub mod mcp;
+pub mod service;
