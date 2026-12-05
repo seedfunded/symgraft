@@ -625,3 +625,250 @@ fn verify_gate_auto_rolls_back_on_failed_command() {
     // File on disk must be automatically restored to original
     assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
 }
+
+#[test]
+fn python_decorated_function_edit_and_delete_preserves_syntax() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("routes.py");
+    fs::write(
+        &file_path,
+        r#"@login_required
+def secret_page():
+    return "ok"
+
+def public_page():
+    return "hi"
+"#,
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let read = engine.read_symbol("routes.py::secret_page").unwrap();
+    assert!(read.source.starts_with("@login_required"));
+
+    engine
+        .delete_symbol(&read.symbol.id, "claude-code", false)
+        .unwrap();
+    let after = fs::read_to_string(&file_path).unwrap();
+    assert!(!after.contains("@login_required"));
+    assert!(after.contains("def public_page"));
+}
+
+#[test]
+fn typescript_exported_function_delete_leaves_no_orphan_export() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("api.ts");
+    fs::write(
+        &file_path,
+        r#"export function fetchUser(id: string): string {
+    return `/users/${id}`;
+}
+
+export function health(): string {
+    return "ok";
+}
+"#,
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let read = engine.read_symbol("api.ts::fetchUser").unwrap();
+    assert!(read.source.starts_with("export function fetchUser"));
+
+    engine
+        .delete_symbol(&read.symbol.id, "codex-cli", false)
+        .unwrap();
+    let after = fs::read_to_string(&file_path).unwrap();
+    assert!(!after.contains("fetchUser"));
+    assert!(after.contains("export function health"));
+}
+
+#[test]
+fn mcp_blocks_unallowlisted_verify_cmd_and_permits_allowlisted_cmd() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("app.rs");
+    fs::write(&file_path, "pub fn num() -> i32 {\n    1\n}\n").unwrap();
+    fs::write(
+        dir.path().join(".symgraft.toml"),
+        "allow_verify = [\"true\"]\nverify_timeout_secs = 5\n",
+    )
+    .unwrap();
+
+    let server = McpServer::new(dir.path(), "claude-code");
+
+    let blocked: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ast_edit",
+                        "arguments": {
+                            "target": "app.rs::num",
+                            "replacement": "pub fn num() -> i32 {\n    2\n}",
+                            "verify_cmd": "echo pwned"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(blocked["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("allow_verify"));
+    assert!(fs::read_to_string(&file_path).unwrap().contains("1"));
+
+    #[cfg(unix)]
+    {
+        let allowed: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ast_edit",
+                            "arguments": {
+                                "target": "app.rs::num",
+                                "replacement": "pub fn num() -> i32 {\n    2\n}",
+                                "verify_cmd": "true"
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(allowed["result"]["isError"], false);
+        assert!(fs::read_to_string(&file_path).unwrap().contains("2"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_command_timeout_kills_hung_process_and_rolls_back() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("slow.rs");
+    let orig = "pub fn x() -> i32 {\n    1\n}\n";
+    fs::write(&file_path, orig).unwrap();
+    fs::write(dir.path().join(".symgraft.toml"), "verify_timeout_secs = 1\n").unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let err = engine
+        .edit_symbol_verified(
+            "slow.rs::x",
+            "pub fn x() -> i32 {\n    2\n}",
+            "cli",
+            false,
+            "sleep 5",
+        )
+        .unwrap_err();
+    assert!(matches!(err, GateError::VerifyTimeout { timeout_secs: 1, .. }));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
+}
+
+#[test]
+fn mcp_index_pagination_and_tool_annotations() {
+    let dir = tempdir().unwrap();
+    let mut src = String::new();
+    for i in 0..8 {
+        src.push_str(&format!("pub fn fn_{i}() -> i32 {{ {i} }}\n"));
+    }
+    fs::write(dir.path().join("many.rs"), &src).unwrap();
+
+    let server = McpServer::new(dir.path(), "codex-cli");
+
+    let list_resp: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let index_tool = tools.iter().find(|t| t["name"] == "ast_index").unwrap();
+    assert_eq!(index_tool["annotations"]["readOnlyHint"], true);
+    let delete_tool = tools.iter().find(|t| t["name"] == "ast_delete").unwrap();
+    assert_eq!(delete_tool["annotations"]["destructiveHint"], true);
+
+    let page_resp: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ast_index",
+                        "arguments": { "limit": 3, "offset": 2 }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let payload: Value =
+        serde_json::from_str(page_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["total_count"], 8);
+    assert_eq!(payload["returned_count"], 3);
+    assert_eq!(payload["has_more"], true);
+    assert_eq!(payload["next_offset"], 5);
+}
+
+#[test]
+fn journal_compaction_prunes_old_transactions_and_unreferenced_blobs() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("counter.rs");
+    fs::write(&file_path, "pub fn c() -> i32 {\n    0\n}\n").unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    for i in 1..=6 {
+        engine
+            .edit_symbol(
+                "counter.rs::c",
+                &format!("pub fn c() -> i32 {{\n    {i}\n}}"),
+                "claude-code",
+                false,
+            )
+            .unwrap();
+    }
+
+    let compact = engine.journal().compact(2).unwrap();
+    assert_eq!(compact.kept_transactions, 2);
+    assert_eq!(compact.pruned_transactions, 4);
+    assert!(compact.pruned_blobs > 0);
+    assert!(engine.journal().verify_integrity().unwrap().ok);
+}
+
+#[test]
+fn lease_ids_are_opaque_and_non_sequential() {
+    let dir = tempdir().unwrap();
+    let handle = spawn_daemon(dir.path()).unwrap();
+    let client = LeaseClient::for_workspace(dir.path());
+
+    let lease = match client
+        .send(&DaemonRequest::Acquire {
+            file: "a.rs".into(),
+            symbol: "foo".into(),
+            agent_id: "claude-code".into(),
+            ttl_secs: 60,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Lease { lease } => lease,
+        other => panic!("expected lease, got {other:?}"),
+    };
+
+    assert!(lease.lease_id.starts_with("lease-"));
+    assert_eq!(lease.lease_id.len(), "lease-".len() + 12);
+    assert_ne!(lease.lease_id, "lease-000001");
+    handle.stop();
+}
