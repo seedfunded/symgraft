@@ -174,8 +174,9 @@ fn visit_node(
     out: &mut Vec<SymbolInfo>,
 ) {
     let mut pushed_scope = false;
+    let mut skip_child_id: Option<usize> = None;
 
-    if let Some((kind, name, pushes_scope)) = classify_node(lang, node, src) {
+    if let Some((kind, name, pushes_scope, wrapped_child)) = classify_node(lang, node, src) {
         let qualified_name = if scope.is_empty() {
             name.clone()
         } else {
@@ -204,10 +205,18 @@ fn visit_node(
             scope.push(name);
             pushed_scope = true;
         }
+        skip_child_id = wrapped_child.map(|c| c.id());
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        if skip_child_id == Some(child.id()) {
+            let mut inner_cursor = child.walk();
+            for grandchild in child.children(&mut inner_cursor) {
+                visit_node(lang, grandchild, src, rel_file, scope, out);
+            }
+            continue;
+        }
         visit_node(lang, child, src, rel_file, scope, out);
     }
 
@@ -216,22 +225,22 @@ fn visit_node(
     }
 }
 
-fn classify_node(
+fn classify_node<'a>(
     lang: SupportedLanguage,
-    node: Node<'_>,
+    node: Node<'a>,
     src: &[u8],
-) -> Option<(&'static str, String, bool)> {
+) -> Option<(&'static str, String, bool, Option<Node<'a>>)> {
     let kind = node.kind();
     match lang {
         SupportedLanguage::Rust => match kind {
-            "function_item" => Some(("function", field_text(node, "name", src)?, false)),
-            "struct_item" => Some(("struct", field_text(node, "name", src)?, true)),
-            "enum_item" => Some(("enum", field_text(node, "name", src)?, true)),
-            "trait_item" => Some(("trait", field_text(node, "name", src)?, true)),
-            "mod_item" => Some(("mod", field_text(node, "name", src)?, true)),
-            "type_item" => Some(("type", field_text(node, "name", src)?, false)),
-            "const_item" => Some(("const", field_text(node, "name", src)?, false)),
-            "static_item" => Some(("static", field_text(node, "name", src)?, false)),
+            "function_item" => Some(("function", field_text(node, "name", src)?, false, None)),
+            "struct_item" => Some(("struct", field_text(node, "name", src)?, true, None)),
+            "enum_item" => Some(("enum", field_text(node, "name", src)?, true, None)),
+            "trait_item" => Some(("trait", field_text(node, "name", src)?, true, None)),
+            "mod_item" => Some(("mod", field_text(node, "name", src)?, true, None)),
+            "type_item" => Some(("type", field_text(node, "name", src)?, false, None)),
+            "const_item" => Some(("const", field_text(node, "name", src)?, false, None)),
+            "static_item" => Some(("static", field_text(node, "name", src)?, false, None)),
             "impl_item" => {
                 let ty = field_text(node, "type", src)?;
                 let label = if let Some(tr) = field_text(node, "trait", src) {
@@ -239,42 +248,61 @@ fn classify_node(
                 } else {
                     format!("impl {ty}")
                 };
-                Some(("impl", label, true))
+                Some(("impl", label, true, None))
             }
             _ => None,
         },
         SupportedLanguage::Python => match kind {
-            "function_definition" => Some(("function", field_text(node, "name", src)?, false)),
-            "class_definition" => Some(("class", field_text(node, "name", src)?, true)),
+            "decorated_definition" => {
+                let inner = node.child_by_field_name("definition")?;
+                let (inner_kind, inner_name, pushes, _) = classify_node(lang, inner, src)?;
+                Some((inner_kind, inner_name, pushes, Some(inner)))
+            }
+            "function_definition" => Some(("function", field_text(node, "name", src)?, false, None)),
+            "class_definition" => Some(("class", field_text(node, "name", src)?, true, None)),
             _ => None,
         },
         SupportedLanguage::JavaScript | SupportedLanguage::TypeScript | SupportedLanguage::Tsx => {
             match kind {
-                "function_declaration" => Some(("function", field_text(node, "name", src)?, false)),
-                "method_definition" => Some(("method", field_text(node, "name", src)?, false)),
-                "class_declaration" => Some(("class", field_text(node, "name", src)?, true)),
-                "interface_declaration" => {
-                    Some(("interface", field_text(node, "name", src)?, true))
+                "export_statement" => {
+                    let decl = node.child_by_field_name("declaration")?;
+                    let (inner_kind, inner_name, pushes, _) = classify_node(lang, decl, src)?;
+                    Some((inner_kind, inner_name, pushes, Some(decl)))
                 }
-                "type_alias_declaration" => Some(("type", field_text(node, "name", src)?, false)),
-                "enum_declaration" => Some(("enum", field_text(node, "name", src)?, true)),
+                "function_declaration" => {
+                    Some(("function", field_text(node, "name", src)?, false, None))
+                }
+                "method_definition" => {
+                    Some(("method", field_text(node, "name", src)?, false, None))
+                }
+                "class_declaration" => Some(("class", field_text(node, "name", src)?, true, None)),
+                "interface_declaration" => {
+                    Some(("interface", field_text(node, "name", src)?, true, None))
+                }
+                "type_alias_declaration" => {
+                    Some(("type", field_text(node, "name", src)?, false, None))
+                }
+                "enum_declaration" => Some(("enum", field_text(node, "name", src)?, true, None)),
                 "lexical_declaration" | "variable_declaration" => {
-                    extract_js_arrow_or_const(node, src)
+                    let (k, n, p) = extract_js_arrow_or_const(node, src)?;
+                    Some((k, n, p, None))
                 }
                 _ => None,
             }
         }
         SupportedLanguage::Go => match kind {
-            "function_declaration" => Some(("function", field_text(node, "name", src)?, false)),
+            "function_declaration" => {
+                Some(("function", field_text(node, "name", src)?, false, None))
+            }
             "method_declaration" => {
                 let name = field_text(node, "name", src)?;
                 if let Some(recv) = extract_go_receiver(node, src) {
-                    Some(("method", format!("{recv}::{name}"), false))
+                    Some(("method", format!("{recv}::{name}"), false, None))
                 } else {
-                    Some(("method", name, false))
+                    Some(("method", name, false, None))
                 }
             }
-            "type_spec" => Some(("type", field_text(node, "name", src)?, false)),
+            "type_spec" => Some(("type", field_text(node, "name", src)?, false, None)),
             _ => None,
         },
     }
