@@ -71,6 +71,12 @@ pub enum GateError {
         code: Option<i32>,
         output: String,
     },
+
+    #[error("verification command `{command}` is not permitted by .symgraft.toml allow_verify policy")]
+    VerifyNotAllowed { command: String },
+
+    #[error("verification command `{command}` timed out after {timeout_secs}s and was terminated; transaction automatically rolled back")]
+    VerifyTimeout { command: String, timeout_secs: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, GateError>;

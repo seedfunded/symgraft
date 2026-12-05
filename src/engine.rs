@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
@@ -12,6 +13,7 @@ use crate::ast::{
     extract_symbols, find_references_in_source, short_sha256, validate_syntax, SymbolInfo,
     SymbolRef, SymbolTarget,
 };
+use crate::config::ProjectConfig;
 use crate::error::{GateError, Result};
 use crate::journal::{now_ms, Journal, TxAction, TxRecord};
 use crate::lang::SupportedLanguage;
@@ -66,13 +68,19 @@ pub struct DryRunPreview {
 pub struct GateEngine {
     root: PathBuf,
     journal: Journal,
+    config: ProjectConfig,
 }
 
 impl GateEngine {
     pub fn open(workspace_root: impl AsRef<Path>) -> Result<Self> {
         let root = workspace_root.as_ref().canonicalize()?;
         let journal = Journal::open(&root)?;
-        Ok(Self { root, journal })
+        let config = ProjectConfig::load(&root)?;
+        Ok(Self {
+            root,
+            journal,
+            config,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -81,6 +89,10 @@ impl GateEngine {
 
     pub fn journal(&self) -> &Journal {
         &self.journal
+    }
+
+    pub fn config(&self) -> &ProjectConfig {
+        &self.config
     }
 
     /// Resolves a relative path safely inside the workspace root, blocking both
@@ -134,10 +146,11 @@ impl GateEngine {
             _ => self.root.clone(),
         };
 
+        let custom_ignores = &self.config.ignore_dirs;
         let mut candidate_files = Vec::new();
         for entry in WalkDir::new(&scan_root)
             .into_iter()
-            .filter_entry(|e| !is_ignored_dir(e.path()))
+            .filter_entry(|e| !is_ignored_dir(e.path(), custom_ignores))
         {
             let entry = match entry {
                 Ok(e) => e,
@@ -730,18 +743,40 @@ impl GateEngine {
 
     pub fn run_verify_command(&self, cmd: &str) -> Result<String> {
         #[cfg(unix)]
-        let output = Command::new("sh")
+        let mut child = Command::new("sh")
             .arg("-c")
             .arg(cmd)
             .current_dir(&self.root)
-            .output()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
         #[cfg(windows)]
-        let output = Command::new("cmd")
+        let mut child = Command::new("cmd")
             .args(["/C", cmd])
             .current_dir(&self.root)
-            .output()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
+        let timeout_secs = self.config.verify_timeout_secs;
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GateError::VerifyTimeout {
+                    command: cmd.to_string(),
+                    timeout_secs,
+                });
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let output = child.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{stdout}{stderr}").trim().to_string();
@@ -1002,10 +1037,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn is_ignored_dir(path: &Path) -> bool {
+fn is_ignored_dir(path: &Path, custom_ignores: &[String]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    if custom_ignores.iter().any(|c| c == name) {
+        return true;
+    }
     matches!(
         name,
         ".git"

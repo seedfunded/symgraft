@@ -110,7 +110,16 @@ impl LeaseTable {
         }
 
         self.counter += 1;
-        let lease_id = format!("lease-{:06}", self.counter);
+        let seed = format!(
+            "{}-{}-{}-{}-{}-{:?}",
+            std::process::id(),
+            now,
+            self.counter,
+            norm_file,
+            agent_id,
+            std::time::Instant::now()
+        );
+        let lease_id = format!("lease-{}", &crate::ast::full_sha256(seed.as_bytes())[..12]);
         let lease = Lease {
             lease_id: lease_id.clone(),
             file: norm_file,
