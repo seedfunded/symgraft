@@ -1,6 +1,6 @@
 {
   "name": "symgraft",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Transactional AST edit engine and multi-agent symbol-lease daemon in Rust for Claude Code, Codex CLI, Antigravity, OpenCode, DeepSeek, Kimi, Qwen & GLM",
   "license": "MIT",
   "author": "seedfunded",

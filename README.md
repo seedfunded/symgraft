@@ -125,11 +125,26 @@ Run `symgraft mcp --agent <name>` as a local stdio MCP server, or call `symgraft
 | `ast_lease_release` | Release a held symbol lease |
 | `ast_lease_list` | Inspect all active leases across concurrent agents |
 
+## Workspace Policy (`.symgraft.toml`)
+
+Drop an optional `.symgraft.toml` at your repository root to configure verification security, timeouts, lease defaults, and custom ignored directories:
+
+```toml
+# Commands that untrusted MCP clients (LLMs) are allowed to invoke via verify_cmd
+default_verify = "cargo check"
+allow_verify = ["cargo check", "cargo test", "cargo clippy --all-targets"]
+verify_timeout_secs = 30
+default_lease_ttl_secs = 60
+ignore_dirs = ["vendor", "generated"]
+```
+
 ## Security & Reliability
 
+- **MCP command-injection protection:** When called over MCP, `verify_cmd` is strictly checked against `.symgraft.toml` `allow_verify` / `default_verify`—arbitrary LLM shell commands are rejected before execution.
+- **Verification timeouts:** Hung compiler or test processes are killed after `verify_timeout_secs` and the transaction is automatically rolled back.
+- **Opaque lease handles:** Multi-agent lease IDs use 48-bit SHA-256 opaque handles (`lease-<12 hex>`) instead of predictable counters.
 - **Symlink-escape guard:** Canonicalizes all paths strictly inside the workspace root.
-- **Cross-OS local IPC:** `0600` Unix domain socket on macOS/Linux; token-authenticated `127.0.0.1` loopback on Windows.
-- **Bounded under pressure:** 16 MiB IPC read cap, 64-worker concurrency cap, poison-safe mutex recovery, deadlock-free sorted multi-file locking, O(1) journal sequence counter, and zero telemetry or outbound network calls.
+- **Cross-OS local IPC & journal safety:** `0600` Unix domain socket on macOS/Linux, token-authenticated `127.0.0.1` loopback on Windows, cross-OS journal lockfile serialization, `symgraft compact --keep 100` blob garbage collection, 16 MiB IPC read cap, 64-worker concurrency cap, poison-safe locking, and zero telemetry or outbound network calls.
 
 ## License
 
