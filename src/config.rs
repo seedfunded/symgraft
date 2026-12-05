@@ -131,12 +131,11 @@ fn strip_comment(line: &str) -> &str {
 
 fn parse_string(val: &str) -> Option<String> {
     let trimmed = val.trim();
-    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
-        if trimmed.len() >= 2 {
-            return Some(trimmed[1..trimmed.len() - 1].to_string());
-        }
+        return Some(trimmed[1..trimmed.len() - 1].to_string());
     }
     None
 }
