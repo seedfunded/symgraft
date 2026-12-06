@@ -18,7 +18,9 @@ pub enum GateError {
     #[error("failed to parse source file: {0}")]
     ParseFailed(PathBuf),
 
-    #[error("invalid symbol target '{0}': expected '<path>::<symbol>' or '<path>::<symbol>@<hash>'")]
+    #[error(
+        "invalid symbol target '{0}': expected '<path>::<symbol>' or '<path>::<symbol>@<hash>'"
+    )]
     InvalidTarget(String),
 
     #[error("symbol '{symbol}' not found in '{file}'. Hint: run `symgraft index {file}` to list available symbols.")]
@@ -72,7 +74,9 @@ pub enum GateError {
         output: String,
     },
 
-    #[error("verification command `{command}` is not permitted by .symgraft.toml allow_verify policy")]
+    #[error(
+        "verification command `{command}` is not permitted by .symgraft.toml allow_verify policy"
+    )]
     VerifyNotAllowed { command: String },
 
     #[error("verification command `{command}` timed out after {timeout_secs}s and was terminated; transaction automatically rolled back")]

@@ -123,7 +123,12 @@ fn collect_syntax_errors(node: Node<'_>, out: &mut Vec<String>, limit: usize) {
         } else {
             "unexpected syntax".to_string()
         };
-        out.push(format!("line {} col {}: {}", start.row + 1, start.column + 1, kind));
+        out.push(format!(
+            "line {} col {}: {}",
+            start.row + 1,
+            start.column + 1,
+            kind
+        ));
         return;
     }
     let mut cursor = node.walk();
@@ -259,7 +264,9 @@ fn classify_node<'a>(
                 let (inner_kind, inner_name, pushes, _) = classify_node(lang, inner, src)?;
                 Some((inner_kind, inner_name, pushes, Some(inner)))
             }
-            "function_definition" => Some(("function", field_text(node, "name", src)?, false, None)),
+            "function_definition" => {
+                Some(("function", field_text(node, "name", src)?, false, None))
+            }
             "class_definition" => Some(("class", field_text(node, "name", src)?, true, None)),
             _ => None,
         },

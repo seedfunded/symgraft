@@ -325,10 +325,7 @@ fn high_concurrency_20_agents_same_file_zero_data_loss() {
             let resp = client
                 .send(&DaemonRequest::ApplyEdit {
                     target: id,
-                    replacement: format!(
-                        "pub fn worker_{i}() -> usize {{\n    {}\n}}",
-                        i + 1000
-                    ),
+                    replacement: format!("pub fn worker_{i}() -> usize {{\n    {}\n}}", i + 1000),
                     agent_id: agent.clone(),
                     allow_syntax_error: false,
                     verify_cmd: None,
@@ -353,7 +350,10 @@ fn high_concurrency_20_agents_same_file_zero_data_loss() {
     let final_src = fs::read_to_string(&file_path).unwrap();
     for i in 0..20 {
         let expected = format!("pub fn worker_{i}() -> usize {{\n    {}\n}}", i + 1000);
-        assert!(final_src.contains(&expected), "missing update for worker_{i}");
+        assert!(
+            final_src.contains(&expected),
+            "missing update for worker_{i}"
+        );
     }
 
     let health = engine.journal().verify_integrity().unwrap();
@@ -372,7 +372,11 @@ fn dry_run_previews_diff_without_touching_disk() {
 
     let engine = GateEngine::open(dir.path()).unwrap();
     let preview = engine
-        .preview_edit("demo.rs::answer", "pub fn answer() -> i32 {\n    42\n}", false)
+        .preview_edit(
+            "demo.rs::answer",
+            "pub fn answer() -> i32 {\n    42\n}",
+            false,
+        )
         .unwrap();
 
     assert!(preview.syntax_verified);
@@ -423,9 +427,7 @@ fn mcp_jsonrpc_roundtrip() {
 
     let list_resp: Value = serde_json::from_str(
         &server
-            .handle_line(
-                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
-            )
+            .handle_line(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
             .unwrap(),
     )
     .unwrap();
@@ -510,8 +512,9 @@ pub fn verify_token(token: &str) -> bool {
 
     // Only 2 real identifier occurrences: the definition in auth.rs and the call in routes.rs
     assert_eq!(refs.len(), 2);
-    assert!(refs.iter().any(|r| r.file == "src/routes.rs"
-        && r.enclosing_symbol.as_deref() == Some("handle_login")));
+    assert!(refs.iter().any(
+        |r| r.file == "src/routes.rs" && r.enclosing_symbol.as_deref() == Some("handle_login")
+    ));
     assert!(!refs.iter().any(|r| r.line_text.contains("comment")));
     assert!(!refs.iter().any(|r| r.line_text.contains("string literal")));
 }
@@ -759,7 +762,11 @@ fn verify_command_timeout_kills_hung_process_and_rolls_back() {
     let file_path = dir.path().join("slow.rs");
     let orig = "pub fn x() -> i32 {\n    1\n}\n";
     fs::write(&file_path, orig).unwrap();
-    fs::write(dir.path().join(".symgraft.toml"), "verify_timeout_secs = 1\n").unwrap();
+    fs::write(
+        dir.path().join(".symgraft.toml"),
+        "verify_timeout_secs = 1\n",
+    )
+    .unwrap();
 
     let engine = GateEngine::open(dir.path()).unwrap();
     let err = engine
@@ -771,7 +778,13 @@ fn verify_command_timeout_kills_hung_process_and_rolls_back() {
             "sleep 5",
         )
         .unwrap_err();
-    assert!(matches!(err, GateError::VerifyTimeout { timeout_secs: 1, .. }));
+    assert!(matches!(
+        err,
+        GateError::VerifyTimeout {
+            timeout_secs: 1,
+            ..
+        }
+    ));
     assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
 }
 

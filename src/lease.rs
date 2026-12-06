@@ -20,7 +20,9 @@ pub const MAX_IPC_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CONCURRENT_CONNS: usize = 64;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct ActiveConnGuard {
@@ -496,7 +498,8 @@ impl DaemonState {
                     self.engine
                         .edit_batch_verified(&edits, &agent_id, allow_syntax_error, &cmd)
                 } else {
-                    self.engine.edit_batch(&edits, &agent_id, allow_syntax_error)
+                    self.engine
+                        .edit_batch(&edits, &agent_id, allow_syntax_error)
                 };
                 match res {
                     Ok(receipt) => DaemonResponse::BatchReceipt { receipt },
@@ -828,7 +831,10 @@ mod transport {
 
         pub fn is_running(&self) -> bool {
             self.sock.exists()
-                && matches!(self.send(&DaemonRequest::Ping), Ok(DaemonResponse::Pong { .. }))
+                && matches!(
+                    self.send(&DaemonRequest::Ping),
+                    Ok(DaemonResponse::Pong { .. })
+                )
         }
 
         pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
@@ -904,7 +910,9 @@ mod transport {
         full_sha256(seed.as_bytes())
     }
 
-    fn bind_checked(engine: &GateEngine) -> Result<(TcpListener, String, String, PathBuf, PathBuf)> {
+    fn bind_checked(
+        engine: &GateEngine,
+    ) -> Result<(TcpListener, String, String, PathBuf, PathBuf)> {
         let port_file = port_file_path(engine.root());
         let token_file = token_file_path(engine.root());
         if port_file.exists() {
@@ -1035,7 +1043,10 @@ mod transport {
 
         pub fn is_running(&self) -> bool {
             port_file_path(&self.root).exists()
-                && matches!(self.send(&DaemonRequest::Ping), Ok(DaemonResponse::Pong { .. }))
+                && matches!(
+                    self.send(&DaemonRequest::Ping),
+                    Ok(DaemonResponse::Pong { .. })
+                )
         }
 
         pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse> {

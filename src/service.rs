@@ -218,7 +218,12 @@ impl GateService {
         }
     }
 
-    pub fn rollback_tx(&self, tx_id: &str, agent_id: &str, force_file: bool) -> Result<EditReceipt> {
+    pub fn rollback_tx(
+        &self,
+        tx_id: &str,
+        agent_id: &str,
+        force_file: bool,
+    ) -> Result<EditReceipt> {
         let client = self.client();
         if client.is_running() {
             match client.send(&DaemonRequest::RollbackTx {

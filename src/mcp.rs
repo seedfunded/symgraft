@@ -102,7 +102,10 @@ impl McpServer {
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match self.dispatch_tool(name, &args) {
                     Ok(value) => json!({
                         "jsonrpc": "2.0",
@@ -207,7 +210,13 @@ impl McpServer {
 
                 let receipt = self
                     .service
-                    .edit(target, replacement, &agent_id, allow_syntax_error, verify_cmd)
+                    .edit(
+                        target,
+                        replacement,
+                        &agent_id,
+                        allow_syntax_error,
+                        verify_cmd,
+                    )
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(receipt).map_err(|e| e.to_string())
             }
@@ -361,7 +370,10 @@ impl McpServer {
                 if !client.is_running() {
                     return Ok(json!({ "daemon_running": false, "leases": [] }));
                 }
-                match client.send(&DaemonRequest::List).map_err(|e| e.to_string())? {
+                match client
+                    .send(&DaemonRequest::List)
+                    .map_err(|e| e.to_string())?
+                {
                     DaemonResponse::Leases { leases } => {
                         Ok(json!({ "daemon_running": true, "leases": leases }))
                     }

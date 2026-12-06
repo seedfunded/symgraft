@@ -218,7 +218,11 @@ impl GateEngine {
             merged
         });
 
-        all.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.start_byte.cmp(&b.start_byte)));
+        all.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.start_byte.cmp(&b.start_byte))
+        });
         Ok(all)
     }
 
@@ -1022,10 +1026,7 @@ fn find_symbol<'a>(symbols: &'a [SymbolInfo], file: &str, name: &str) -> Result<
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
         ".symgraft-tmp-{file_name}-{}-{}-{seq}",

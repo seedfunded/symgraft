@@ -57,7 +57,9 @@ impl ProjectConfig {
                 return true;
             }
         }
-        self.allow_verify.iter().any(|allowed| allowed.trim() == trimmed)
+        self.allow_verify
+            .iter()
+            .any(|allowed| allowed.trim() == trimmed)
     }
 
     /// Minimal, zero-dependency parser for flat `.symgraft.toml` settings.
@@ -191,7 +193,10 @@ ignore_dirs = ["vendor", "generated"]
 "#;
         let cfg = ProjectConfig::parse(toml);
         assert_eq!(cfg.default_verify.as_deref(), Some("cargo check"));
-        assert_eq!(cfg.allow_verify, vec!["cargo test", "cargo clippy --all-targets"]);
+        assert_eq!(
+            cfg.allow_verify,
+            vec!["cargo test", "cargo clippy --all-targets"]
+        );
         assert_eq!(cfg.verify_timeout_secs, 45);
         assert_eq!(cfg.default_lease_ttl_secs, 120);
         assert_eq!(cfg.ignore_dirs, vec!["vendor", "generated"]);

@@ -305,7 +305,10 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 for r in &page.items {
                     let owner = r.enclosing_id.as_deref().unwrap_or("<top-level>");
-                    println!("{}:{}:{}  [{}]  {}", r.file, r.line, r.column, owner, r.line_text);
+                    println!(
+                        "{}:{}:{}  [{}]  {}",
+                        r.file, r.line, r.column, owner, r.line_text
+                    );
                 }
                 if page.has_more {
                     println!(
@@ -668,7 +671,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     DaemonResponse::Error { message } => return Err(message),
                     other => return Err(format!("unexpected daemon response: {other:?}")),
                 },
-                LeaseCmd::List => match client.send(&DaemonRequest::List).map_err(|e| e.to_string())? {
+                LeaseCmd::List => match client
+                    .send(&DaemonRequest::List)
+                    .map_err(|e| e.to_string())?
+                {
                     DaemonResponse::Leases { leases } => {
                         if cli.json {
                             println!(
@@ -758,7 +764,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| e.to_string())?
                 );
             } else {
-                println!("symgraft v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+                println!(
+                    "symgraft v{} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS
+                );
                 println!("workspace : {}", engine.root().display());
                 println!(
                     "policy    : {} (verify timeout: {}s, allow_verify: {} rule(s))",
