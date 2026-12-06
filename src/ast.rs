@@ -183,10 +183,11 @@ fn visit_node(
             format!("{}::{}", scope.join("::"), name)
         };
 
-        let slice = &src[node.start_byte()..node.end_byte()];
+        let (start_byte, start_line) = leading_attached_span(lang, node, src);
+        let slice = &src[start_byte..node.end_byte()];
         let hash = short_sha256(slice);
         let id = format!("{rel_file}::{qualified_name}@{hash}");
-        let signature = extract_signature(slice);
+        let signature = extract_signature(&src[node.start_byte()..node.end_byte()]);
 
         out.push(SymbolInfo {
             id,
@@ -194,9 +195,9 @@ fn visit_node(
             qualified_name,
             kind: kind.to_string(),
             hash,
-            start_byte: node.start_byte(),
+            start_byte,
             end_byte: node.end_byte(),
-            start_line: node.start_position().row + 1,
+            start_line,
             end_line: node.end_position().row + 1,
             signature,
         });
@@ -351,6 +352,43 @@ fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+fn leading_attached_span(lang: SupportedLanguage, node: Node<'_>, src: &[u8]) -> (usize, usize) {
+    let mut start_byte = node.start_byte();
+    let mut start_line = node.start_position().row + 1;
+    if lang != SupportedLanguage::Rust {
+        return (start_byte, start_line);
+    }
+
+    let mut cur = node;
+    while let Some(prev) = cur.prev_sibling() {
+        let is_attached = match prev.kind() {
+            "attribute_item" => true,
+            "line_comment" => prev
+                .utf8_text(src)
+                .map(|t| t.starts_with("///") && !t.starts_with("////"))
+                .unwrap_or(false),
+            "block_comment" => prev
+                .utf8_text(src)
+                .map(|t| t.starts_with("/**") && !t.starts_with("/***") && t != "/**/")
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !is_attached {
+            break;
+        }
+        let gap = &src[prev.end_byte()..start_byte];
+        let newlines = gap.iter().filter(|&&b| b == b'\n').count();
+        if newlines > 1 {
+            break;
+        }
+        start_byte = prev.start_byte();
+        start_line = prev.start_position().row + 1;
+        cur = prev;
+    }
+
+    (start_byte, start_line)
 }
 
 fn extract_signature(slice: &[u8]) -> String {
