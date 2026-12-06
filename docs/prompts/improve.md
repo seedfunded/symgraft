@@ -61,22 +61,22 @@ Evaluate setup, configuration, installation, integration, APIs, examples, error 
 
 Do not manufacture issues to justify changes. Prioritize findings by severity, likelihood, and practical impact.
 
-## 4. Evaluate HookSpec and related functionality
+## 4. Evaluate symgraft and related functionality
 
-Give the HookSpec system particular attention, along with the functionality and infrastructure connected to it.
+Give the symgraft system particular attention, along with the functionality and infrastructure connected to it.
 
 Understand its current purpose, behavior, interfaces, assumptions, limitations, and how developers interact with it. Identify what is confusing, incomplete, inflexible, fragile, or unnecessarily difficult to use.
 
 Consider improvements to its design, validation, extensibility, integration, error reporting, documentation, examples, and testing where those improvements are justified by the actual implementation and project goals.
 
-Do not redesign HookSpec merely to make it look more sophisticated. Preserve useful existing behavior unless there is a strong reason to change it.
+Do not redesign symgraft merely to make it look more sophisticated. Preserve useful existing behavior unless there is a strong reason to change it.
 
 ## 5. Identify and prioritize meaningful improvements
 
 Consider improvements across:
 
 - Core functionality and feature completeness.
-- HookSpec and its related systems.
+- symgraft and its related systems.
 - Architecture, modularity, and extensibility.
 - Correctness, reliability, and edge-case handling.
 - Security and safe defaults.
@@ -154,7 +154,7 @@ At the end, report:
 3. **Audit findings:** The most important issues discovered, with evidence and priority.
 4. **Implemented improvements:** What you added, fixed, simplified, removed, or redesigned.
 5. **Architectural impact:** Which components changed, why, and how the changes affect future development.
-6. **HookSpec improvements:** What changed and what benefit it provides.
+6. **symgraft improvements:** What changed and what benefit it provides.
 7. **Security and reliability:** Issues addressed and risks that remain.
 8. **Testing and validation:** Exact checks run and their results.
 9. **Compatibility:** Any behavior changes, breaking changes, or migration steps.
