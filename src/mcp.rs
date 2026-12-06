@@ -313,6 +313,34 @@ impl McpServer {
                     other => Err(format!("unexpected daemon response: {other:?}")),
                 }
             }
+            "ast_lease_renew" => {
+                let lease_id = req_str(args, "lease_id")?.to_string();
+                let default_ttl = self
+                    .service
+                    .engine()
+                    .map(|e| e.config().default_lease_ttl_secs)
+                    .unwrap_or(60);
+                let ttl_secs = args
+                    .get("ttl_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_ttl);
+                match self
+                    .service
+                    .client()
+                    .send(&DaemonRequest::Renew {
+                        lease_id,
+                        agent_id,
+                        ttl_secs,
+                    })
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Lease { lease } => {
+                        serde_json::to_value(lease).map_err(|e| e.to_string())
+                    }
+                    DaemonResponse::Error { message } => Err(message),
+                    other => Err(format!("unexpected daemon response: {other:?}")),
+                }
+            }
             "ast_lease_release" => {
                 let lease_id = req_str(args, "lease_id")?.to_string();
                 match self
@@ -494,6 +522,20 @@ fn tool_definitions() -> Value {
                     "ttl_secs": { "type": "integer", "default": 60 }
                 },
                 "required": ["file", "symbol"]
+            }
+        },
+        {
+            "name": "ast_lease_renew",
+            "description": "Extend the TTL of an active AST symbol lease held by the caller agent.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": { "type": "string" },
+                    "agent_id": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "default": 60 }
+                },
+                "required": ["lease_id"]
             }
         },
         {

@@ -214,6 +214,13 @@ enum LeaseCmd {
         #[arg(long)]
         ttl: Option<u64>,
     },
+    Renew {
+        lease_id: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
     Release {
         lease_id: String,
         #[arg(long)]
@@ -594,6 +601,43 @@ fn run(cli: Cli) -> Result<(), String> {
                                     lease.symbol,
                                     lease.agent_id,
                                     lease.expires_at_ms
+                                );
+                            }
+                        }
+                        DaemonResponse::Error { message } => return Err(message),
+                        other => return Err(format!("unexpected daemon response: {other:?}")),
+                    }
+                }
+                LeaseCmd::Renew {
+                    lease_id,
+                    agent,
+                    ttl,
+                } => {
+                    let ttl_secs = ttl.unwrap_or_else(|| {
+                        service
+                            .engine()
+                            .map(|e| e.config().default_lease_ttl_secs)
+                            .unwrap_or(60)
+                    });
+                    match client
+                        .send(&DaemonRequest::Renew {
+                            lease_id,
+                            agent_id: agent,
+                            ttl_secs,
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Lease { lease } => {
+                            if cli.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&lease)
+                                        .map_err(|e| e.to_string())?
+                                );
+                            } else {
+                                println!(
+                                    "renewed {} ({}::{}) until {}",
+                                    lease.lease_id, lease.file, lease.symbol, lease.expires_at_ms
                                 );
                             }
                         }
