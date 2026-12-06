@@ -111,6 +111,18 @@ pub fn render_config(platform: AgentPlatform) -> String {
     }
 }
 
+pub fn render_symgraft_toml_template() -> String {
+    r#"# symgraft workspace policy
+# Uncomment commands that MCP coding agents (LLMs) are allowed to run via verify_cmd.
+# default_verify = "cargo check"
+allow_verify = []
+verify_timeout_secs = 30
+default_lease_ttl_secs = 60
+ignore_dirs = []
+"#
+    .to_string()
+}
+
 pub fn write_default_files(workspace: &Path) -> Result<Vec<String>> {
     let mut written = Vec::new();
     let mcp_path = workspace.join(".mcp.json");
@@ -122,6 +134,11 @@ pub fn write_default_files(workspace: &Path) -> Result<Vec<String>> {
     if !agents_path.exists() {
         fs::write(&agents_path, render_agents_md_snippet())?;
         written.push("AGENTS.md".to_string());
+    }
+    let policy_path = workspace.join(".symgraft.toml");
+    if !policy_path.exists() {
+        fs::write(&policy_path, render_symgraft_toml_template())?;
+        written.push(".symgraft.toml".to_string());
     }
     Ok(written)
 }
