@@ -429,7 +429,7 @@ fn mcp_jsonrpc_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 12);
 
     let edit_resp: Value = serde_json::from_str(
         &server
@@ -871,4 +871,106 @@ fn lease_ids_are_opaque_and_non_sequential() {
     assert_eq!(lease.lease_id.len(), "lease-".len() + 12);
     assert_ne!(lease.lease_id, "lease-000001");
     handle.stop();
+}
+
+#[test]
+fn rust_attributed_and_documented_function_edit_and_delete_preserves_syntax() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("checks.rs");
+    fs::write(
+        &file_path,
+        r#"/// Verifies basic arithmetic.
+#[test]
+fn sample_test() {
+    assert_eq!(2 + 2, 4);
+}
+
+pub fn keep_me() -> i32 {
+    1
+}
+"#,
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let read = engine.read_symbol("checks.rs::sample_test").unwrap();
+    assert!(read.source.starts_with("/// Verifies basic arithmetic."));
+    assert!(read.source.contains("#[test]"));
+    assert!(read.symbol.signature.starts_with("fn sample_test"));
+
+    engine
+        .delete_symbol(&read.symbol.id, "claude-code", false)
+        .unwrap();
+    let after = fs::read_to_string(&file_path).unwrap();
+    assert!(!after.contains("#[test]"));
+    assert!(!after.contains("Verifies basic arithmetic"));
+    assert!(after.contains("pub fn keep_me"));
+}
+
+#[test]
+fn mcp_lease_renew_extends_ttl() {
+    let dir = tempdir().unwrap();
+    let handle = spawn_daemon(dir.path()).unwrap();
+    let server = McpServer::new(dir.path(), "claude-code");
+
+    let acq: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ast_lease_acquire",
+                        "arguments": { "file": "a.rs", "symbol": "foo", "ttl_secs": 10 }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let lease: Value =
+        serde_json::from_str(acq["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let lease_id = lease["lease_id"].as_str().unwrap();
+    let orig_exp = lease["expires_at_ms"].as_u64().unwrap();
+
+    let ren: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ast_lease_renew",
+                        "arguments": { "lease_id": lease_id, "ttl_secs": 120 }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ren["result"]["isError"], false);
+    let renewed: Value =
+        serde_json::from_str(ren["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(renewed["expires_at_ms"].as_u64().unwrap() > orig_exp);
+    handle.stop();
+}
+
+#[test]
+fn init_write_scaffolds_symgraft_toml_without_overwriting() {
+    let dir = tempdir().unwrap();
+    let created = symgraft::integrate::write_default_files(dir.path()).unwrap();
+    assert!(created.contains(&".mcp.json".to_string()));
+    assert!(created.contains(&"AGENTS.md".to_string()));
+    assert!(created.contains(&".symgraft.toml".to_string()));
+
+    let cfg = symgraft::config::ProjectConfig::load(dir.path()).unwrap();
+    assert_eq!(cfg.verify_timeout_secs, 30);
+    assert!(cfg.allow_verify.is_empty());
+
+    let second = symgraft::integrate::write_default_files(dir.path()).unwrap();
+    assert!(second.is_empty());
 }
