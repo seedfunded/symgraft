@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +20,7 @@ use crate::journal::{now_ms, Journal, TxAction, TxRecord};
 use crate::lang::SupportedLanguage;
 
 static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_VERIFY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadResult {
@@ -763,11 +765,14 @@ impl GateEngine {
             .stderr(Stdio::piped())
             .spawn()?;
 
+        let stdout_handle = spawn_pipe_drain(child.stdout.take());
+        let stderr_handle = spawn_pipe_drain(child.stderr.take());
+
         let timeout_secs = self.config.verify_timeout_secs;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        loop {
-            if child.try_wait()?.is_some() {
-                break;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
@@ -778,19 +783,24 @@ impl GateEngine {
                 });
             }
             thread::sleep(Duration::from_millis(15));
-        }
+        };
 
-        let output = child.wait_with_output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let combined = format!("{stdout}{stderr}").trim().to_string();
 
-        if output.status.success() {
+        if status.success() {
             Ok(combined)
         } else {
             Err(GateError::VerifyFailed {
                 command: cmd.to_string(),
-                code: output.status.code(),
+                code: status.code(),
                 output: combined,
             })
         }
@@ -991,6 +1001,43 @@ impl GateEngine {
             syntax_verified: true,
         })
     }
+}
+
+fn spawn_pipe_drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|reader| thread::spawn(move || drain_pipe_bounded(reader, MAX_VERIFY_OUTPUT_BYTES)))
+}
+
+fn drain_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if collected.len() < max_bytes {
+                    let remaining = max_bytes - collected.len();
+                    let to_copy = n.min(remaining);
+                    collected.extend_from_slice(&buf[..to_copy]);
+                    if n > remaining {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if truncated {
+        collected.extend_from_slice(b"\n...[verify output truncated]...\n");
+    }
+    collected
 }
 
 fn render_symbol_diff(symbol: &str, before: &str, after: &str) -> String {
