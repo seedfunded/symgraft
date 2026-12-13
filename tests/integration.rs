@@ -987,3 +987,60 @@ fn init_write_scaffolds_symgraft_toml_without_overwriting() {
     let second = symgraft::integrate::write_default_files(dir.path()).unwrap();
     assert!(second.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_command_with_large_output_succeeds_without_deadlock() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("big.rs");
+    fs::write(&file_path, "pub fn val() -> i32 {\n    1\n}\n").unwrap();
+    fs::write(
+        dir.path().join(".symgraft.toml"),
+        "verify_timeout_secs = 3\n",
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let noisy_ok = "awk 'BEGIN { s = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; for (i = 0; i < 4000; i++) { print s; print s > \"/dev/stderr\" } }'";
+
+    let receipt = engine
+        .edit_symbol_verified(
+            "big.rs::val",
+            "pub fn val() -> i32 {\n    2\n}",
+            "cli",
+            false,
+            noisy_ok,
+        )
+        .unwrap();
+    assert_eq!(receipt.symbol, "val");
+    assert!(fs::read_to_string(&file_path).unwrap().contains("2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_command_with_large_output_failure_returns_verify_failed_and_rolls_back() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("big_fail.rs");
+    let orig = "pub fn val() -> i32 {\n    1\n}\n";
+    fs::write(&file_path, orig).unwrap();
+    fs::write(
+        dir.path().join(".symgraft.toml"),
+        "verify_timeout_secs = 3\n",
+    )
+    .unwrap();
+
+    let engine = GateEngine::open(dir.path()).unwrap();
+    let noisy_fail = "awk 'BEGIN { s = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; for (i = 0; i < 4000; i++) { print s; print s > \"/dev/stderr\" } exit 1 }'";
+
+    let err = engine
+        .edit_symbol_verified(
+            "big_fail.rs::val",
+            "pub fn val() -> i32 {\n    99\n}",
+            "cli",
+            false,
+            noisy_fail,
+        )
+        .unwrap_err();
+    assert!(matches!(err, GateError::VerifyFailed { code: Some(1), .. }));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), orig);
+}
